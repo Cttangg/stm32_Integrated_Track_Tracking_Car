@@ -1,62 +1,100 @@
-# STM32 循迹小车
+# STM32 循迹小车固件工程
 
-基于 STM32F103C8T6、STM32Cube HAL 和 C11 的双电机循迹小车固件工程。当前版本已接入调试串口、八路灰度、按键、OLED 和 ICM45686；应用主循环维护 UART/OLED，运动闭环及循迹任务尚未接入。
+基于 **STM32F103C8T6**（Cortex-M3 @ 72 MHz，64 KB Flash / 20 KB RAM）、STM32Cube HAL 与 C11 构建的双电机循迹小车底层固件工程。
 
-## 目录
+当前版本已完成核心外设驱动的非阻塞/低开销整合（调试串口、ICM45686 六轴 IMU、异步 OLED、四路按键与八路灰度传感器）；电机闭环控制与循迹状态机将在后续阶段接入。
 
-| 路径 | 内容 |
-| --- | --- |
-| `Core/Lib/uart.c/.h` | USART1 DMA 调试串口 |
-| `Core/Lib/grayscale/` | 八路灰度读取、极性配置与黑白判断 |
-| `Core/Lib/key/` | 按键及硬件适配 |
-| `Core/Lib/oled/` | I2C 中断异步 OLED 驱动及字库 |
-| `Core/Lib/imu/` | ICM45686 SPI 驱动及厂家参考源码 |
-| `Core/Src/`、`Core/Inc/` | CubeMX 初始化、主循环与中断 |
-| `Drivers/` | STM32 HAL 与 CMSIS |
-| `tests/`、`docs/` | 主机测试、外设绑定与迁移说明 |
+---
 
-## 构建
+## 目录与模块架构
 
-将 CMake 3.22+、Ninja 和 Arm GNU 工具链 `arm-none-eabi-*` 加入 PATH，在本目录运行：
+各驱动模块统一采用分层设计：`*.c/.h` 实现设备逻辑与状态机，`*_port.c/.h` 封装寄存器/HAL 访问，`*_config.h` 管理极性、周期与地址等编译期参数。
+
+| 路径 | 状态 | 职责与运行机制 |
+| --- | --- | --- |
+| `Core/Lib/uart.c/.h` | 已接入 | **USART1 调试串口**：RX DMA 循环接收 + 块拷贝入环，TX 1024 B 环形连续段零拷贝 DMA 直发；支持可插拔帧协议解析，主循环运行 `UART_Task()` |
+| `Core/Lib/imu/` | 已接入 | **ICM45686 六轴 IMU**：SPI2 寄存器级高速读写，SysTick 每 5 ms（200 Hz）采样并完成整型物理量换算（mg / mdps / m℃），主循环通过 `Icm45686_GetLatest()` 无锁/短临界区读取快照 |
+| `Core/Lib/oled/` | 已接入 | **0.96 寸 OLED 显示**：I2C1 400 kHz 中断异步分页状态机，仅占用 129 B 页发送帧与 64 B 文本缓冲（无 1 KB 全屏显存开销），主循环运行 `OLED_Task()` |
+| `Core/Lib/key/` | 已接入 | **四路按键输入**：KEY1～KEY3 双边沿 EXTI 唤醒 + KEY4 轮询，SysTick 1 ms 倒计时消抖（空闲零关中断快速路径）与事件队列 |
+| `Core/Lib/grayscale/` | 已实现 | **八路灰度传感器**：基于 Cortex-M3 `RBIT` 单周期硬件位反转指令无分支提取 8 路探头位图，支持通道极性翻转掩码与全黑/全白内联判别 |
+| `Core/Src/`、`Core/Inc/` | 已生成 | CubeMX 系统时钟（72 MHz）、外设初始化及中断入口（自定义代码严格位于 `USER CODE` 区） |
+| `tests/`、`docs/` | 已配套 | 基于原生 GCC 的主机端 HAL 桩单元测试、硬件绑定与驱动迁移说明 |
+
+---
+
+## 外设与引脚速查
+
+| 外设模块 | MCU 资源与引脚绑定 | 中断 / 调度配置 |
+| --- | --- | --- |
+| 调试串口 | `USART1`：PA9 (TX)、PA10 (RX) | `DMA1_Ch4/5` + `USART1_IRQn`（优先级 0），`UART_Task()` |
+| OLED 屏幕 | `I2C1`：PB6 (SCL)、PB7 (SDA)，默认地址 `0x3C` | `I2C1_EV/ER_IRQn`（优先级 1），`OLED_Task()` |
+| ICM45686 | `SPI2`：PB12 (CS)、PB13 (SCK)、PB14 (MISO)、PB15 (MOSI) | `SysTick`（优先级 15）每 5 ms 采样，DWT 微秒超时保护 |
+| 四路按键 | KEY1～3：PC13、PC14、PC15；KEY4：PA15 | `EXTI15_10_IRQn`（优先级 2）+ `SysTick` 1 ms 消抖 |
+| 八路灰度 | PIN0～7（左→右）：PB11、PB10、PB1、PB0、PA5、PA4、PA3、PA2 | GPIO 输入直读（bit0 对应车头最左侧 PIN0） |
+| 双电机预留 | 电机 1：PB9 (`TIM4_CH4`)、PA8 (`DIR1`)、PA0/PA1 (`TIM2`)<br>电机 2：PB8 (`TIM4_CH3`)、PB5 (`DIR2`)、PA6/PA7 (`TIM3`) | 仅完成 GPIO 基础配置，定时器与闭环待接入 |
+| 声光与总线预留 | `BUZZER`：PB3，`LED`：PB4；`CAN1`：PA11/PA12；`TIM1` | 已生成基础初始化，上层驱动待接入 |
+
+---
+
+## 构建与资源占用
+
+### 1. 编译构建
+
+确保 `cmake`（3.22+）、`ninja` 与 `arm-none-eabi-gcc` 已加入 `PATH`（STM32Cube 工具链通常位于 `%LOCALAPPDATA%\stm32cube\bundles\`），在工程根目录执行：
 
 ```powershell
+# Debug 构建（生成 compile_commands.json 供 clangd 索引）
 cmake --preset Debug
 cmake --build --preset Debug
+
+# Release 构建（-Os 体积与效率优化）
+cmake --preset Release
+cmake --build --preset Release
 ```
 
-生成 `build/Debug/stm32_Integrated_Track_Tracking_Car.elf`。Release 使用对应的 `Release` 预设；`.clangd` 使用 Debug 编译数据库。当前链接地址为 `0x08000000`，Flash 64 KB、RAM 20 KB，以本工程配置为准。
+构建产物位于 `build/<Preset>/stm32_Integrated_Track_Tracking_Car.elf`（Flash 起始地址 `0x08000000`）。
 
-## 测试
+### 2. 当前静态资源占用
 
-需要原生 GCC，在工程根目录执行：
+| 构建预设 | Flash 占用 (64 KB) | RAM 占用 (20 KB) |
+| --- | ---: | ---: |
+| `Debug` (`-O0 -g3`) | 36,028 B (54.97%) | 4,144 B (20.23%) |
+| `Release` (`-Os -g0`) | 20,616 B (31.46%) | 4,144 B (20.23%) |
+
+---
+
+## 主机端单元测试
+
+使用原生 `gcc` 编译运行模块状态机与边界条件测试（不会触发烧录或硬件动作）：
 
 ```powershell
-powershell -File tests/imu/run_tests.ps1
-powershell -File tests/oled/run_tests.ps1
+powershell -ExecutionPolicy Bypass -File tests/imu/run_tests.ps1
+powershell -ExecutionPolicy Bypass -File tests/oled/run_tests.ps1
 ```
 
-测试使用 HAL 桩验证驱动行为，不能代替真实传感器、电机或总线时序验证。构建和主机测试均不自动烧录或启动电机。
+> 主机测试通过模拟寄存器与 HAL 回调验证协议状态机、数值换算、超时恢复及计数器回绕，上板后仍需结合真实总线波形与硬件时序验证。
 
-## 配置与文档
+---
 
-引脚与外设通过 `.ioc` 维护；自定义代码保留在 CubeMX 的 USER CODE 区域。模块的 `*_port.c/.h` 封装硬件访问，`*_config.h` 管理极性、方向和通道等配置。
+## 开发维护与文档索引
 
-- [外设列表与绑定关系](docs/外设列表与绑定关系.md)
-- [ICM45686 驱动迁移](docs/ICM45686驱动迁移.md)
-- [SPI 配置对比](docs/ICM45686_SPI配置对比.md)
-- [OLED I2C 中断迁移](docs/OLED_I2C中断迁移.md)
-- [贡献指南](AGENTS.md)
+- **CubeMX 维护边界**：引脚与外设参数通过 `stm32_Integrated_Track_Tracking_Car.ioc` 修改，手写代码仅放置在 `/* USER CODE BEGIN/END */` 区域内，不直接修改 `Drivers/`、`Core/Lib/imu/vendor/` 或 `cmake/stm32cubemx/`。
+- **新增源码注册**：新增模块源码与头文件路径在根目录 `CMakeLists.txt` 中显式声明。
+- **详细设计文档**：
+  - [外设列表与绑定关系](docs/外设列表与绑定关系.md)
+  - [ICM45686 驱动迁移说明](docs/ICM45686驱动迁移.md)
+  - [ICM45686 SPI 配置对比](docs/ICM45686_SPI配置对比.md)
+  - [OLED I2C 中断驱动迁移说明](docs/OLED_I2C中断迁移.md)
+  - [仓库协作与编码指南](AGENTS.md)
 
-## 与集合仓库同步
+### 子模块同步说明
 
-独立仓库由 [Cttangg/stm32project](https://github.com/Cttangg/stm32project) 的同名子模块引用，本机目录仍为 `D:\stm32project\stm32_Integrated_Track_Tracking_Car`。
-
-先在本仓库提交并推送，再在集合仓库提交子模块指针。完整克隆集合时使用：
+本工程可作为独立 Git 仓库维护，也可由父级集合仓库以 Git Submodule 方式引用。同步时先在本仓库内完成提交与推送，再在父仓库更新子模块指针：
 
 ```powershell
+# 首次完整克隆父级集合仓库
 git clone --recurse-submodules https://github.com/Cttangg/stm32project.git
-# 已有集合仓库
+
+# 在已有集合仓库中初始化并拉取子模块
 git submodule update --init --recursive
 ```
-
-构建缓存及本机配置不纳入提交；厂家源码保留原有声明，本次整理未新增自定义代码许可证。

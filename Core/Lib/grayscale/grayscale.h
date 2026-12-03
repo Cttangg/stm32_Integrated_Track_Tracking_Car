@@ -16,9 +16,16 @@ uint8_t Grayscale_ReadRaw(void);
 /* 应用翻转掩码后，1 表示黑线，0 表示白底。 */
 uint8_t Grayscale_Read(void);
 
-/* 传入同一次 Grayscale_Read() 的结果，判断函数不重新采样。 */
-bool Grayscale_IsAllBlack(uint8_t data);
-bool Grayscale_IsAllWhite(uint8_t data);
+/* 传入同一次 Grayscale_Read() 的结果，内联比较零调用开销。 */
+static inline bool Grayscale_IsAllBlack(uint8_t data)
+{
+  return data == 0xFFU;
+}
+
+static inline bool Grayscale_IsAllWhite(uint8_t data)
+{
+  return data == 0x00U;
+}
 
 #ifdef __cplusplus
 }

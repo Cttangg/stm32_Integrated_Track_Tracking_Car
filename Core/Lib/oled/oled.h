@@ -23,12 +23,12 @@ typedef enum
 } OLED_Result;
 
 #define OLED_ERR_NONE OLED_OK
-#define Max_Column 128U
-#define Max_Row 64U
+#define Max_Column    128U
+#define Max_Row       64U
 
-/* 所有写接口均为前台异步请求：返回 OK 仅代表已接受。
- * 主循环必须调用 OLED_Task()；忙时拒绝新请求，不覆盖发送中的缓冲区。
- * Init 异步完成上电等待、屏幕配置、清屏和开屏，无需紧接着调用 CLS。
+/* 所有写接口均为前台异步请求：返回 OLED_OK 仅代表已接受。
+ * 主循环必须周期调用 OLED_Task()；忙时拒绝新请求，不覆盖发送中的缓冲区。
+ * OLED_Init 异步完成上电等待、屏幕配置、清屏和开屏，无需紧接着调用 OLED_CLS。
  */
 OLED_Result OLED_Init(void);
 void OLED_Task(void);
@@ -40,13 +40,7 @@ OLED_Result OLED_CLS(void);
 OLED_Result OLED_ON(void);
 OLED_Result OLED_OFF(void);
 
-/* 保留 TI 函数名；这些接口同样异步，需要逐个等待完成。addr 是控制字节。 */
-OLED_Result I2C_WriteByte(uint8_t addr, uint8_t data);
-OLED_Result WriteCmd(uint8_t command);
-OLED_Result WriteData(uint8_t data);
-OLED_Result OLED_SetPos(uint8_t x, uint8_t page);
-
-/* line/column 从 1 开始；字号 1：6×8、8行21列；字号 2：8×16、4行16列。
+/* line/column 从 1 开始；字号 1：6×8（8行21列）；字号 2：8×16（4行16列）。
  * 字符串截断到当前行右边界，不自动换行；不支持中文。
  */
 OLED_Result OLED_ShowChar(uint8_t line, uint8_t column, char ch, uint8_t size);

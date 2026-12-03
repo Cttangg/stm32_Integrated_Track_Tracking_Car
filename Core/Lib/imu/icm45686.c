@@ -31,25 +31,30 @@ Icm45686_Result Icm45686_Init(void)
   inv_imu_int_state_t interrupts = {0};
   inv_imu_int_pin_config_t pin = {0};
   uint32_t key;
+
   if (__get_IPSR() != 0U || __get_PRIMASK() != 0U)
   {
     return ICM45686_ERROR_NOT_READY;
   }
+
   /* 先停止采样，允许前台显式重新初始化，不与 SysTick 的设备访问交叉。 */
   key = __get_PRIMASK();
   __disable_irq();
   g_enabled = 0U;
   __set_PRIMASK(key);
+
   memset(&g_device, 0, sizeof(g_device));
   memset(&g_status, 0, sizeof(g_status));
   memset(&g_sample, 0, sizeof(g_sample));
   g_sample_valid = 0U;
   g_divider = 0U;
+
   IMU_CHECK(Icm45686Port_Init());
   g_device.transport.read_reg = Icm45686Port_ReadReg;
   g_device.transport.write_reg = Icm45686Port_WriteReg;
   g_device.transport.sleep_us = Icm45686Port_SleepUs;
   g_device.transport.serif_type = UI_SPI4;
+
   Icm45686Port_SleepUs(3000U);
   IMU_CHECK(inv_imu_get_who_am_i(&g_device, &g_status.who_am_i));
   if (g_status.who_am_i != INV_IMU_WHOAMI)
@@ -57,6 +62,7 @@ Icm45686_Result Icm45686_Init(void)
     g_status.last_result = ICM45686_ERROR_ID;
     return ICM45686_ERROR_ID;
   }
+
   slew.pads_spi_slew = DRIVE_CONFIG0_PADS_SPI_SLEW_TYP_10NS;
   IMU_CHECK(inv_imu_write_reg(&g_device, DRIVE_CONFIG0, 1U, (uint8_t *)&slew));
   Icm45686Port_SleepUs(2U);
@@ -67,6 +73,7 @@ Icm45686_Result Icm45686_Init(void)
   IMU_CHECK(inv_imu_set_gyro_frequency(&g_device, GYRO_CONFIG0_GYRO_ODR_200_HZ));
   IMU_CHECK(inv_imu_set_accel_ln_bw(&g_device, IPREG_SYS2_REG_131_ACCEL_UI_LPFBW_DIV_4));
   IMU_CHECK(inv_imu_set_gyro_ln_bw(&g_device, IPREG_SYS1_REG_172_GYRO_UI_LPFBW_DIV_4));
+
   /* 仅轮询器件内部 DRDY 状态，不依赖 MCU EXTI 接线。 */
   pin.int_polarity = INTX_CONFIG2_INTX_POLARITY_HIGH;
   pin.int_mode = INTX_CONFIG2_INTX_MODE_PULSE;
@@ -77,6 +84,7 @@ Icm45686_Result Icm45686_Init(void)
   IMU_CHECK(inv_imu_set_accel_mode(&g_device, PWR_MGMT0_ACCEL_MODE_LN));
   IMU_CHECK(inv_imu_set_gyro_mode(&g_device, PWR_MGMT0_GYRO_MODE_LN));
   Icm45686Port_SleepUs(GYR_STARTUP_TIME_US);
+
   g_status.initialized = true;
   g_status.last_result = ICM45686_NO_DATA;
   __DMB();
@@ -86,9 +94,10 @@ Icm45686_Result Icm45686_Init(void)
 
 static void capture(void)
 {
-  int1_status0_t ready = {0};
-  inv_imu_sensor_data_t raw = {0};
+  int1_status0_t ready;
+  inv_imu_sensor_data_t raw;
   int rc = inv_imu_read_reg(&g_device, INT1_STATUS0, 1U, (uint8_t *)&ready);
+
   if (rc == 0 && !ready.int1_status_drdy)
   {
     g_status.last_result = ICM45686_NO_DATA;
@@ -106,28 +115,31 @@ static void capture(void)
     g_status.last_result = ICM45686_ERROR_IO;
     return;
   }
-  for (uint32_t i = 0U; i < 3U; i++)
+
+  if (raw.accel_data[0] == INT16_MIN || raw.accel_data[1] == INT16_MIN ||
+      raw.accel_data[2] == INT16_MIN || raw.gyro_data[0] == INT16_MIN ||
+      raw.gyro_data[1] == INT16_MIN || raw.gyro_data[2] == INT16_MIN)
   {
-    if (raw.accel_data[i] == INT16_MIN || raw.gyro_data[i] == INT16_MIN)
-    {
-      g_sample_valid = 0U;
-      g_status.last_result = ICM45686_NO_DATA;
-      return;
-    }
+    g_sample_valid = 0U;
+    g_status.last_result = ICM45686_NO_DATA;
+    return;
   }
+
   for (uint32_t i = 0U; i < 3U; i++)
   {
-    g_sample.accel_raw[i] = raw.accel_data[i];
-    g_sample.gyro_raw[i] = raw.gyro_data[i];
-    g_sample.accel_mg[i] = (int32_t)raw.accel_data[i] * 4000 / 32768;
-    /* 1000000/32768 约分，避免中间乘积溢出 int32_t 或引入 64 位除法。 */
-    g_sample.gyro_mdps[i] = (int32_t)raw.gyro_data[i] * 15625 / 512;
+    int32_t a = raw.accel_data[i];
+    int32_t g = raw.gyro_data[i];
+    g_sample.accel_raw[i] = (int16_t)a;
+    g_sample.gyro_raw[i] = (int16_t)g;
+    /* ±4g: 4000/32768 == 125/1024；±1000dps: 1000000/32768 == 15625/512 */
+    g_sample.accel_mg[i] = (a * 125) / 1024;
+    g_sample.gyro_mdps[i] = (g * 15625) / 512;
   }
   g_sample.temperature_raw = raw.temp_data;
-  g_sample.temperature_mdegc = 25000 + (int32_t)raw.temp_data * 1000 / 128;
+  /* 1000/128 == 125/16 */
+  g_sample.temperature_mdegc = 25000 + ((int32_t)raw.temp_data * 125) / 16;
   g_sample.timestamp_ms = HAL_GetTick();
   g_sample.sequence = ++g_status.sample_count;
-  g_status.last_sample_ms = g_sample.timestamp_ms;
   g_status.last_result = ICM45686_OK;
   g_sample_valid = 1U;
 }
@@ -135,15 +147,13 @@ static void capture(void)
 void Icm45686_Tick1ms(void)
 {
   uint32_t start, elapsed;
-  if (!g_enabled)
-  {
-    return;
-  }
-  if (++g_divider < ICM45686_SAMPLE_PERIOD_MS)
+
+  if (!g_enabled || ++g_divider < ICM45686_SAMPLE_PERIOD_MS)
   {
     return;
   }
   g_divider = 0U;
+
   start = DWT->CYCCNT;
   capture();
   elapsed = DWT->CYCCNT - start;
@@ -158,6 +168,7 @@ Icm45686_Result Icm45686_GetLatest(Icm45686_Sample *out)
 {
   Icm45686_Result result;
   uint32_t key;
+
   if (out == NULL)
   {
     return ICM45686_ERROR_PARAM;
@@ -170,7 +181,7 @@ Icm45686_Result Icm45686_GetLatest(Icm45686_Sample *out)
   }
   else if (!g_sample_valid)
   {
-    result = g_status.last_result == ICM45686_ERROR_IO ?
+    result = (g_status.last_result == ICM45686_ERROR_IO) ?
         ICM45686_ERROR_IO : ICM45686_NO_DATA;
   }
   else if ((uint32_t)(HAL_GetTick() - g_sample.timestamp_ms) > ICM45686_SAMPLE_MAX_AGE_MS)
@@ -179,7 +190,8 @@ Icm45686_Result Icm45686_GetLatest(Icm45686_Sample *out)
   }
   else
   {
-    *out = g_sample; result = ICM45686_OK;
+    *out = g_sample;
+    result = ICM45686_OK;
   }
   __set_PRIMASK(key);
   return result;
