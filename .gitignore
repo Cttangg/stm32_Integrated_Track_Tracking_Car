@@ -1,3 +1,9 @@
 build
 mx.scratch
 !.settings
+
+# 本机缓存及临时备份
+__pycache__/
+*.pyc
+*.opencode_bak
+.claude/

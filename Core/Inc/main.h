@@ -79,6 +79,8 @@ void Error_Handler(void);
 #define PIN1_GPIO_Port GPIOB
 #define PIN0_Pin GPIO_PIN_11
 #define PIN0_GPIO_Port GPIOB
+#define IMU_CS_Pin GPIO_PIN_12
+#define IMU_CS_GPIO_Port GPIOB
 #define DIR1_Pin GPIO_PIN_8
 #define DIR1_GPIO_Port GPIOA
 #define KEY4_Pin GPIO_PIN_15

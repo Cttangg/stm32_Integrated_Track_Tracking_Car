@@ -45,11 +45,28 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
+    Core/Lib/uart.c
+    Core/Lib/grayscale/grayscale.c
+    Core/Lib/grayscale/grayscale_port.c
+    Core/Lib/imu/icm45686.c
+    Core/Lib/imu/icm45686_port.c
+    Core/Lib/key/key.c
+    Core/Lib/key/key_port.c
+    Core/Lib/oled/oled.c
+    Core/Lib/oled/oled_port.c
+    Core/Lib/imu/vendor/ICM45686_SPI/ICM45686/inv_imu_driver.c
+    Core/Lib/imu/vendor/ICM45686_SPI/ICM45686/inv_imu_transport.c
 )
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined include paths
+    Core/Lib
+    Core/Lib/grayscale
+    Core/Lib/imu
+    Core/Lib/oled
+    Core/Lib/key
+    Core/Lib/imu/vendor/ICM45686_SPI/ICM45686
 )
 
 # Add project symbols (macros)
