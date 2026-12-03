@@ -107,8 +107,6 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
-  /* KEY1?3 ?? EXTI?KEY4 ? SysTick ??? */
-  Key_Init();
   MX_DMA_Init();
   MX_CAN_Init();
   MX_I2C1_Init();
@@ -116,6 +114,8 @@ int main(void)
   MX_TIM1_Init();
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
+  /* KEY1～KEY3 使用 EXTI 边沿唤醒消抖，KEY4 在 SysTick 中轮询消抖。 */
+  Key_Init();
   UART_Init();
   if (UART_Open(UART_P1) != UART_OK)
   {

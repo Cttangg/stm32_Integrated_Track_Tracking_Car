@@ -39,7 +39,6 @@ typedef struct
   int vendor_result;
   uint32_t sample_count;
   uint32_t read_errors;
-  uint32_t last_sample_ms;
   uint32_t last_capture_cycles;
   uint32_t max_capture_cycles;
 } Icm45686_Status;

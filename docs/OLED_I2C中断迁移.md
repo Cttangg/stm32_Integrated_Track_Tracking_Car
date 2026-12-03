@@ -46,7 +46,7 @@ I2C1 当前由 OLED 模块独占，不能同时由其他代码发起 HAL I2C 事
 
 `OLED_Task()` 已接入主循环，初始化已在外设初始化后的 USER CODE 区域调用。Task 推进上电等待、初始化命令、8 页清屏、开屏；缺屏/NACK 时停止后续帧，保留串口、IMU 和主循环。回调缺失超过 20 ms 时在前台取消旧事务并重置 I2C 控制器，释放旧缓冲所有权。失败后 `OLED_IsReady()` 为假，需显式重新调用 `OLED_Init()`；控制器复位不保证能释放被外部设备持续拉低的总线。
 
-保留 `I2C_WriteByte`、`WriteCmd`、`WriteData`、`OLED_SetPos` 的名称供低层调试使用，它们也都是异步请求；`I2C_WriteByte` 的 addr 参数是控制字节 0x00/0x40，并不是设备地址。多个连续命令应等待完成，不能忽略 BUSY。无需额外调用原 TI 的空函数 `OLED_I2C_Init()`。
+已移除原 TI 阻塞库中无命名空间前缀且不适配异步整页架构的单字节裸写包装（`I2C_WriteByte`、`WriteCmd`、`WriteData`、`OLED_SetPos`），统一通过分页填充、开关屏及字符/数值显示接口提交异步请求；无需调用原 TI 的空函数 `OLED_I2C_Init()`。
 
 ## 修正的原库边界
 
