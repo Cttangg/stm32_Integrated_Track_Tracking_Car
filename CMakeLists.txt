@@ -45,12 +45,19 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
+    Core/Lib/can_bus/can_bus.c
+    Core/Lib/can_bus/can_bus_port.c
     Core/Lib/uart.c
     Core/Lib/grayscale/grayscale.c
     Core/Lib/grayscale/grayscale_port.c
     Core/Lib/imu/icm45686.c
     Core/Lib/imu/icm45686_port.c
+    Core/Lib/debug/debug_serial.c
+    Core/Lib/motor/motor.c
+    Core/Lib/motor/motor_port.c
     Core/Lib/key/key.c
+    Core/Lib/indicator/indicator.c
+    Core/Lib/indicator/indicator_port.c
     Core/Lib/key/key_port.c
     Core/Lib/oled/oled.c
     Core/Lib/oled/oled_port.c
@@ -66,6 +73,10 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Lib/imu
     Core/Lib/oled
     Core/Lib/key
+    Core/Lib/indicator
+    Core/Lib/motor
+    Core/Lib/debug
+    Core/Lib/can_bus
     Core/Lib/imu/vendor/ICM45686_SPI/ICM45686
 )
 

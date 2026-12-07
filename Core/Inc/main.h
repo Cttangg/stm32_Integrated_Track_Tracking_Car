@@ -49,6 +49,8 @@ extern "C" {
 
 /* USER CODE END EM */
 
+void HAL_TIM_MspPostInit(TIM_HandleTypeDef *htim);
+
 /* Exported functions prototypes ---------------------------------------------*/
 void Error_Handler(void);
 
@@ -59,10 +61,13 @@ void Error_Handler(void);
 /* Private defines -----------------------------------------------------------*/
 #define KEY1_Pin GPIO_PIN_13
 #define KEY1_GPIO_Port GPIOC
+#define KEY1_EXTI_IRQn EXTI15_10_IRQn
 #define KEY2_Pin GPIO_PIN_14
 #define KEY2_GPIO_Port GPIOC
+#define KEY2_EXTI_IRQn EXTI15_10_IRQn
 #define KEY3_Pin GPIO_PIN_15
 #define KEY3_GPIO_Port GPIOC
+#define KEY3_EXTI_IRQn EXTI15_10_IRQn
 #define PIN7_Pin GPIO_PIN_2
 #define PIN7_GPIO_Port GPIOA
 #define PIN6_Pin GPIO_PIN_3
