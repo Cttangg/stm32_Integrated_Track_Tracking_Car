@@ -192,12 +192,33 @@ void CanBus_Task(void)
   for (uint8_t i = 0U; i < 3U; i++)
   {
     uint32_t saved = lock();
-    if (g_slots[i].state == 1U && (uint32_t)(now - g_slots[i].started) >= CAN_BUS_TX_TIMEOUT_MS)
+    if (g_slots[i].state != 0U)
     {
-      if (HAL_CAN_AbortTxRequest(&hcan, 1U << i) == HAL_OK)
+      uint32_t rqcp_mask = CAN_TSR_RQCP0 << (i * 8U);
+      if (!HAL_CAN_IsTxMessagePending(&hcan, 1U << i))
       {
-        g_slots[i].state = 2U;
-        g_stats.tx_timeouts++;
+        /* 硬件邮箱已空且无未决 RQCP 中断（如 Bus-Off 恢复清空或空邮箱 Abort），回收槽位防永久死锁 */
+        if ((CAN1->TSR & rqcp_mask) == 0U)
+        {
+          if (g_slots[i].state == 2U)
+          {
+            g_stats.tx_aborted++;
+          }
+          else
+          {
+            g_stats.tx_failed++;
+          }
+          g_slots[i].state = 0U;
+        }
+      }
+      else if (g_slots[i].state == 1U &&
+               (uint32_t)(now - g_slots[i].started) >= CAN_BUS_TX_TIMEOUT_MS)
+      {
+        if (HAL_CAN_AbortTxRequest(&hcan, 1U << i) == HAL_OK)
+        {
+          g_slots[i].state = 2U;
+          g_stats.tx_timeouts++;
+        }
       }
     }
     __set_PRIMASK(saved);
