@@ -6,35 +6,39 @@
 extern TIM_HandleTypeDef htim2;
 extern TIM_HandleTypeDef htim3;
 extern TIM_HandleTypeDef htim4;
+
 static TIM_HandleTypeDef *const g_encoder[2] = {&htim2, &htim3};
 static uint32_t g_period_counts;
+
 static const Motor_Binding g_binding[2] =
 {
-  {TIM4, TIM_CHANNEL_4, GPIOB, PWM1_Pin, DIR1_GPIO_Port, DIR1_Pin,
-   MOTOR1_FORWARD_DIR_HIGH, TIM2, GPIOA, GPIO_PIN_0, GPIOA, GPIO_PIN_1, MOTOR1_ENCODER_SIGN},
-  {TIM4, TIM_CHANNEL_3, GPIOB, PWM2_Pin, DIR2_GPIO_Port, DIR2_Pin,
-   MOTOR2_FORWARD_DIR_HIGH, TIM3, GPIOA, GPIO_PIN_6, GPIOA, GPIO_PIN_7, MOTOR2_ENCODER_SIGN}
+  {TIM_CHANNEL_4, DIR1_GPIO_Port, TIM2, DIR1_Pin, MOTOR1_FORWARD_DIR_HIGH, MOTOR1_ENCODER_SIGN},
+  {TIM_CHANNEL_3, DIR2_GPIO_Port, TIM3, DIR2_Pin, MOTOR2_FORWARD_DIR_HIGH, MOTOR2_ENCODER_SIGN}
 };
 
 const Motor_Binding *MotorPort_Binding(uint8_t id)
 {
-  return id < 2U ? &g_binding[id] : NULL;
+  return (id < 2U) ? &g_binding[id] : NULL;
 }
+
 void MotorPort_SetDuty(uint8_t id, uint16_t permille)
 {
   __HAL_TIM_SET_COMPARE(&htim4, g_binding[id].pwm_channel,
-      g_period_counts * permille / 1000U);
+                        (g_period_counts * permille) / 1000U);
 }
+
 void MotorPort_SetDirection(uint8_t id, uint8_t forward)
 {
   const Motor_Binding *b = &g_binding[id];
-  uint8_t high = forward ? b->forward_dir_high : !b->forward_dir_high;
-  HAL_GPIO_WritePin(b->dir_port, b->dir_pin, high ? GPIO_PIN_SET : GPIO_PIN_RESET);
+  uint8_t high = forward ? b->forward_dir_high : (uint8_t)!b->forward_dir_high;
+  b->dir_port->BSRR = high ? (uint32_t)b->dir_pin : ((uint32_t)b->dir_pin << 16U);
 }
+
 uint16_t MotorPort_EncoderCount(uint8_t id)
 {
   return (uint16_t)__HAL_TIM_GET_COUNTER(g_encoder[id]);
 }
+
 static void stop_channels(void)
 {
   (void)HAL_TIM_PWM_Stop(&htim4, TIM_CHANNEL_3);
@@ -42,6 +46,7 @@ static void stop_channels(void)
   (void)HAL_TIM_Encoder_Stop(&htim2, TIM_CHANNEL_ALL);
   (void)HAL_TIM_Encoder_Stop(&htim3, TIM_CHANNEL_ALL);
 }
+
 int MotorPort_Init(void)
 {
   uint32_t timer_clock = HAL_RCC_GetPCLK1Freq();
@@ -49,6 +54,7 @@ int MotorPort_Init(void)
   {
     timer_clock *= 2U;
   }
+
   /* 检查实际生成的寄存器配置，不再覆盖 CubeMX 的 PSC/ARR。 */
   if (htim4.Instance != TIM4 || htim4.State != HAL_TIM_STATE_READY ||
       TIM4->PSC != 0U || TIM4->ARR >= 65536U ||
@@ -61,6 +67,7 @@ int MotorPort_Init(void)
   {
     return -1;
   }
+
   for (uint8_t i = 0U; i < 2U; i++)
   {
     TIM_TypeDef *timer = g_binding[i].encoder_timer;
@@ -73,6 +80,7 @@ int MotorPort_Init(void)
       return -1;
     }
   }
+
   g_period_counts = TIM4->ARR + 1U;
   for (uint8_t i = 0U; i < 2U; i++)
   {
@@ -85,6 +93,7 @@ int MotorPort_Init(void)
       return -1;
     }
   }
+
   /* 一次更新使零占空比装载到活动寄存器，再启用 PWM 输出。 */
   TIM4->EGR = TIM_EGR_UG;
   if (HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_4) != HAL_OK ||

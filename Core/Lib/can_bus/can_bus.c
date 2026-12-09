@@ -5,8 +5,13 @@
 #include <string.h>
 extern CAN_HandleTypeDef hcan;
 #define NOTIFICATIONS (CAN_IT_RX_FIFO0_MSG_PENDING | CAN_IT_RX_FIFO0_OVERRUN | CAN_IT_TX_MAILBOX_EMPTY | CAN_IT_BUSOFF | CAN_IT_ERROR_WARNING | CAN_IT_ERROR_PASSIVE | CAN_IT_LAST_ERROR_CODE | CAN_IT_ERROR)
-_Static_assert(CAN_BUS_RX_QUEUE_SIZE > 1U && CAN_BUS_RX_QUEUE_SIZE <= 255U &&
-               CAN_BUS_TX_QUEUE_SIZE > 1U && CAN_BUS_TX_QUEUE_SIZE <= 255U, "Invalid CAN queues");
+_Static_assert(CAN_BUS_RX_QUEUE_SIZE >= 2U && CAN_BUS_RX_QUEUE_SIZE <= 255U &&
+               (CAN_BUS_RX_QUEUE_SIZE & (CAN_BUS_RX_QUEUE_SIZE - 1U)) == 0U &&
+               CAN_BUS_TX_QUEUE_SIZE >= 2U && CAN_BUS_TX_QUEUE_SIZE <= 255U &&
+               (CAN_BUS_TX_QUEUE_SIZE & (CAN_BUS_TX_QUEUE_SIZE - 1U)) == 0U,
+               "Invalid CAN queues");
+#define CAN_RX_MASK (CAN_BUS_RX_QUEUE_SIZE - 1U)
+#define CAN_TX_MASK (CAN_BUS_TX_QUEUE_SIZE - 1U)
 static CanBus_Frame g_rx[CAN_BUS_RX_QUEUE_SIZE], g_tx[CAN_BUS_TX_QUEUE_SIZE];
 static uint8_t g_rx_head, g_rx_tail, g_tx_head, g_tx_tail;
 static struct { uint32_t started; uint8_t state; } g_slots[3];
@@ -103,7 +108,7 @@ CanBus_Result CanBus_Stop(void)
     return CAN_BUS_ERR_HARDWARE;
   }
   saved = lock();
-  g_stats.tx_dropped += (g_tx_head + CAN_BUS_TX_QUEUE_SIZE - g_tx_tail) % CAN_BUS_TX_QUEUE_SIZE;
+  g_stats.tx_dropped += (uint32_t)((g_tx_head - g_tx_tail) & CAN_TX_MASK);
   for (uint8_t i = 0U; i < 3U; i++)
   {
     if (g_slots[i].state)
@@ -149,12 +154,12 @@ CanBus_Result CanBus_Send(uint16_t id, const uint8_t *data, uint8_t length)
   {
     return CAN_BUS_ERR_STATE;
   }
-  next = (uint8_t)((g_tx_head + 1U) % CAN_BUS_TX_QUEUE_SIZE);
+  next = (uint8_t)((g_tx_head + 1U) & CAN_TX_MASK);
   if (next == g_tx_tail)
   {
     return CAN_BUS_ERR_FULL;
   }
-  memset(&g_tx[g_tx_head], 0, sizeof(CanBus_Frame));
+  g_tx[g_tx_head].timestamp_ms = 0U;
   g_tx[g_tx_head].id = id;
   g_tx[g_tx_head].length = length;
   if (length)
@@ -177,7 +182,7 @@ bool CanBus_Read(CanBus_Frame *out)
     __set_PRIMASK(saved); return false;
   }
   *out = g_rx[g_rx_tail];
-  g_rx_tail = (uint8_t)((g_rx_tail + 1U) % CAN_BUS_RX_QUEUE_SIZE);
+  g_rx_tail = (uint8_t)((g_rx_tail + 1U) & CAN_RX_MASK);
   __set_PRIMASK(saved);
   return true;
 }
@@ -192,12 +197,33 @@ void CanBus_Task(void)
   for (uint8_t i = 0U; i < 3U; i++)
   {
     uint32_t saved = lock();
-    if (g_slots[i].state == 1U && (uint32_t)(now - g_slots[i].started) >= CAN_BUS_TX_TIMEOUT_MS)
+    if (g_slots[i].state != 0U)
     {
-      if (HAL_CAN_AbortTxRequest(&hcan, 1U << i) == HAL_OK)
+      uint32_t rqcp_mask = CAN_TSR_RQCP0 << (i * 8U);
+      if (!HAL_CAN_IsTxMessagePending(&hcan, 1U << i))
       {
-        g_slots[i].state = 2U;
-        g_stats.tx_timeouts++;
+        /* 硬件邮箱已空且无未决 RQCP 中断（如 Bus-Off 自动恢复或空邮箱 Abort），回收槽位防止永久死锁。 */
+        if ((CAN1->TSR & rqcp_mask) == 0U)
+        {
+          if (g_slots[i].state == 2U)
+          {
+            g_stats.tx_aborted++;
+          }
+          else
+          {
+            g_stats.tx_failed++;
+          }
+          g_slots[i].state = 0U;
+        }
+      }
+      else if (g_slots[i].state == 1U &&
+               (uint32_t)(now - g_slots[i].started) >= CAN_BUS_TX_TIMEOUT_MS)
+      {
+        if (HAL_CAN_AbortTxRequest(&hcan, 1U << i) == HAL_OK)
+        {
+          g_slots[i].state = 2U;
+          g_stats.tx_timeouts++;
+        }
       }
     }
     __set_PRIMASK(saved);
@@ -239,7 +265,7 @@ void CanBus_Task(void)
     g_slots[index].started = now;
     g_slots[index].state = 1U;
     g_stats.tx_submitted++;
-    g_tx_tail = (uint8_t)((g_tx_tail + 1U) % CAN_BUS_TX_QUEUE_SIZE);
+    g_tx_tail = (uint8_t)((g_tx_tail + 1U) & CAN_TX_MASK);
     __set_PRIMASK(saved);
   }
 }
@@ -250,7 +276,7 @@ void CanBus_OnRx(const CanBus_Frame *frame)
   {
     return;
   }
-  next = (uint8_t)((g_rx_head + 1U) % CAN_BUS_RX_QUEUE_SIZE);
+  next = (uint8_t)((g_rx_head + 1U) & CAN_RX_MASK);
   if (next == g_rx_tail)
   {
     g_stats.rx_dropped++; return;
