@@ -22,6 +22,7 @@ enum
   PHASE_POSITION,
   PHASE_DATA,
   PHASE_ON,
+  PHASE_RAW,
   PHASE_FINISH
 };
 
@@ -41,6 +42,7 @@ static int8_t g_error;
 static uint8_t g_job;
 static uint8_t g_phase;
 static uint8_t g_waiting;
+static uint8_t g_retrying;
 static uint8_t g_ready;
 static uint8_t g_page;
 static uint8_t g_page_end;
@@ -62,7 +64,8 @@ static OLED_Result available(bool initialization)
   {
     return reject(OLED_ERR_BUSY);
   }
-  result = OLEDPort_Init();
+  result = initialization ? OLEDPort_Init() :
+      (OLEDPort_IsForeground() ? OLED_OK : OLED_ERR_CONTEXT);
   if (result != OLED_OK)
   {
     return reject(result);
@@ -85,20 +88,36 @@ static void finish(OLED_Result result)
     g_ready = 0U;
   }
   g_job = JOB_NONE;
-  g_waiting = 0U;
+  g_waiting = g_retrying = 0U;
   g_error = (int8_t)result;
 }
 
-static void send(uint16_t length, uint8_t next_phase)
+static bool send(uint16_t length, uint8_t next_phase)
 {
   OLED_Result result = OLEDPort_Start(g_frame, length);
+  if (result == OLED_ERR_BUSY)
+  {
+    /* 暂时 BUSY 不销毁显示任务；复用上电时间戳限制重试时长。 */
+    if (!g_retrying)
+    {
+      g_delay_start = OLEDPort_Now();
+      g_retrying = 1U;
+    }
+    else if ((uint32_t)(OLEDPort_Now() - g_delay_start) >= OLED_TRANSFER_TIMEOUT_MS)
+    {
+      finish(OLED_ERR_TIMEOUT);
+    }
+    return false;
+  }
   if (result != OLED_OK)
   {
     finish(result);
-    return;
+    return false;
   }
+  g_retrying = 0U;
   g_waiting = 1U;
   g_phase = next_phase;
+  return true;
 }
 
 static void render_page(void)
@@ -178,7 +197,7 @@ void OLED_Task(void)
   switch (g_phase)
   {
     case PHASE_DELAY:
-      if ((uint32_t)(OLEDPort_Now() - g_delay_start) < OLED_POWER_ON_DELAY_MS)
+      if (!g_retrying && (uint32_t)(OLEDPort_Now() - g_delay_start) < OLED_POWER_ON_DELAY_MS)
       {
         return;
       }
@@ -204,10 +223,9 @@ void OLED_Task(void)
           (uint16_t)(g_text_length * (g_size == 2U ? 8U : 6U)) : OLED_WIDTH;
       uint8_t next;
       render_page();
-      g_page++;
-      next = (g_page < g_page_end) ? PHASE_POSITION :
+      next = (g_page + 1U < g_page_end) ? PHASE_POSITION :
           (g_job == JOB_INIT ? PHASE_ON : PHASE_FINISH);
-      send((uint16_t)(length + 1U), next);
+      if (send((uint16_t)(length + 1U), next)) { g_page++; }
       break;
     }
 
@@ -215,6 +233,10 @@ void OLED_Task(void)
       g_frame[0] = 0x00U;
       g_frame[1] = 0xAFU;
       send(2U, PHASE_FINISH);
+      break;
+
+    case PHASE_RAW:
+      send(g_text_length, PHASE_FINISH);
       break;
 
     default:
@@ -271,8 +293,9 @@ static OLED_Result raw_cmd_request(const uint8_t *cmd, uint8_t length)
   memcpy(&g_frame[1], cmd, length);
   g_job = JOB_RAW;
   g_error = (int8_t)OLED_OK;
-  send((uint16_t)(length + 1U), PHASE_FINISH);
-  return g_job == JOB_NONE ? (OLED_Result)g_error : OLED_OK;
+  g_text_length = (uint8_t)(length + 1U);
+  g_phase = PHASE_RAW;
+  return OLED_OK;
 }
 
 OLED_Result OLED_ON(void)

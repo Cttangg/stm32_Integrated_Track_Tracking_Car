@@ -1,22 +1,22 @@
 #include "debug_serial.h"
 #include "main.h"
 #include "motor.h"
+#include "motor_config.h"
 #include "uart.h"
 #include "key.h"
 #include "grayscale.h"
 #include "icm45686.h"
-#include <stdlib.h>
+#include "indicator.h"
 #include <string.h>
 
-/* 仅采样编码器；尚未运行 PID。遥测 20 Hz，编码器快照 2 kHz。 */
-extern TIM_HandleTypeDef htim1;
-static volatile uint8_t g_sampling_ready;
-static volatile int32_t g_delta[2];
-static uint16_t g_previous[2];
+/* 编码器采样与 PI 在 motor 模块执行；这里仅处理命令和 20 Hz 遥测。 */
+#define ENCODER_WINDOW_SAMPLES MOTOR_DISPLAY_WINDOW_TICKS
+#define ENCODER_COUNTS_PER_PULSE 4U
 static char g_tx[224], g_command[48];
 static uint16_t g_length, g_sent;
 static uint8_t g_command_length, g_discard;
 static uint32_t g_last_send;
+static uint8_t g_scope; /* 0：原遥测；1/2：对应电机的 5 ms 响应测试。 */
 static void append(char c) { g_tx[g_length++] = c; }
 static void number(int32_t value)
 {
@@ -28,96 +28,137 @@ static void number(int32_t value)
   while (n) { append(digits[--n]); }
 }
 static void field(int32_t value) { number(value); append(','); }
+/* 20 ms 计数 / 40 次采样 / 四倍频，精确输出至 0.00625 脉冲/0.5 ms。 */
+static void pulse_field(int32_t counts)
+{
+  const uint32_t divisor = ENCODER_WINDOW_SAMPLES * ENCODER_COUNTS_PER_PULSE;
+  uint32_t magnitude = counts < 0 ? 0U - (uint32_t)counts : (uint32_t)counts;
+  uint32_t fraction = (magnitude % divisor) * 100000U / divisor;
+  if (counts < 0) { append('-'); }
+  number((int32_t)(magnitude / divisor));
+  append('.');
+  for (uint32_t place = 10000U; place != 0U; place /= 10U)
+  {
+    append((char)('0' + fraction / place));
+    fraction %= place;
+  }
+  append(',');
+}
+/* 仅解析十进制 int32，越界直接拒绝，不依赖 strtol/errno。 */
+static bool read_integer(char **cursor, int32_t *out)
+{
+  char *p = *cursor;
+  while (*p == ' ' || *p == '\t') { p++; }
+  bool negative = *p == '-';
+  if (*p == '-' || *p == '+') { p++; }
+  if (*p < '0' || *p > '9') { return false; }
+  uint32_t magnitude = 0U;
+  uint32_t limit = negative ? 2147483648U : 2147483647U;
+  do
+  {
+    uint32_t digit = (uint32_t)(*p++ - '0');
+    if (magnitude > (limit - digit) / 10U) { return false; }
+    magnitude = magnitude * 10U + digit;
+  } while (*p >= '0' && *p <= '9');
+  if (*p != '\0' && *p != ' ' && *p != '\t') { return false; }
+  *out = magnitude == 2147483648U ? INT32_MIN :
+      (negative ? -(int32_t)magnitude : (int32_t)magnitude);
+  *cursor = p;
+  return true;
+}
 static void command(void)
 {
-  char *end, *args;
-  long id, value;
-  if (strcmp(g_command, "stop") == 0) { Motor_StopAll(); return; }
-  if (strncmp(g_command, "motor ", 6U) != 0) { return; }
-  args = &g_command[6];
-  id = strtol(args, &end, 10);
-  if (end == args || (*end != ' ' && *end != '\t')) { return; }
-  args = end;
-  value = strtol(args, &end, 10);
-  if (end == args) { return; }
-  while (*end == ' ' || *end == '\t') { end++; }
-  if (*end || id < 1 || id > 2 || value < -1000 || value > 1000) { return; }
-  (void)Motor_SetOutput((Motor_Id)(id - 1), (int16_t)value);
-}
-static void sample_encoder(void)
-{
-  for (uint8_t i = 0U; i < 2U; i++)
+  char *args = strchr(g_command, ' ');
+  if (args == NULL)
   {
-    uint16_t now = 0U, difference;
-    if (Motor_ReadEncoderCount((Motor_Id)i, &now) != MOTOR_OK) { continue; }
-    difference = (uint16_t)(now - g_previous[i]);
-    g_previous[i] = now;
-    g_delta[i] = (difference < 32768U ? (int32_t)difference : (int32_t)difference - 65536) *
-        Motor_GetBinding((Motor_Id)i)->encoder_sign;
+    if (strcmp(g_command, "stop") == 0) { Motor_StopAll(); }
+    return;
   }
-}
-/* 生成的 TIM1_UP_IRQHandler 经 HAL 分发到这里；HAL 已清除更新标志。 */
-void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
-{
-  if (htim == &htim1 && g_sampling_ready)
+  *args++ = '\0';
+  int32_t values[3];
+  uint8_t count = 0U;
+  for (;;)
   {
-    sample_encoder();
+    while (*args == ' ' || *args == '\t') { args++; }
+    if (*args == '\0') { break; }
+    if (count == 3U || !read_integer(&args, &values[count])) { return; }
+    count++;
+  }
+  if (count == 1U)
+  {
+    int32_t value = values[0];
+    if (strcmp(g_command, "scope") == 0 && value >= 0 && value <= 2)
+    {
+      g_scope = (uint8_t)value;
+      g_last_send = HAL_GetTick();
+    }
+    else if (value == 0 || value == 1)
+    {
+      if (strcmp(g_command, "led") == 0) { LED_Set(value != 0); }
+      else if (strcmp(g_command, "buzzer") == 0) { Buzzer_Set(value != 0); }
+    }
+    return;
+  }
+  if (count < 2U || values[0] < 1 || values[0] > MOTOR_COUNT) { return; }
+  Motor_Id id = (Motor_Id)(values[0] - 1);
+  if (count == 2U && strcmp(g_command, "motor") == 0 &&
+      values[1] >= -1000 && values[1] <= 1000)
+  {
+    (void)Motor_SetOutput(id, (int16_t)values[1]);
+  }
+  else if (count == 2U && strcmp(g_command, "speed") == 0)
+  {
+    (void)Motor_SetSpeed(id, values[1]);
+  }
+  else if (count == 3U && strcmp(g_command, "pi") == 0)
+  {
+    (void)Motor_SetSpeedGains(id, values[1], values[2]);
   }
 }
 void DebugSerial_Init(void)
 {
-  uint32_t clock = HAL_RCC_GetPCLK2Freq();
-  if ((RCC->CFGR & RCC_CFGR_PPRE2) != 0U)
-  {
-    clock *= 2U;
-  }
-  g_sampling_ready = 0U;
-  if (htim1.Instance != TIM1 || htim1.State != HAL_TIM_STATE_READY ||
-      TIM1->PSC != 71U || TIM1->ARR != 499U || TIM1->RCR != 0U ||
-      (TIM1->SMCR & TIM_SMCR_SMS) != 0U ||
-      (TIM1->CR1 & (TIM_CR1_CMS | TIM_CR1_DIR)) != 0U ||
-      clock != (TIM1->PSC + 1U) * (TIM1->ARR + 1U) * 2000U)
-  {
-    Error_Handler();
-    return;
-  }
-  for (uint8_t i = 0U; i < 2U; i++)
-  {
-    if (Motor_ReadEncoderCount((Motor_Id)i, &g_previous[i]) != MOTOR_OK)
-    {
-      Error_Handler();
-      return;
-    }
-    g_delta[i] = 0;
-  }
-  __HAL_TIM_SET_COUNTER(&htim1, 0U);
-  __HAL_TIM_CLEAR_FLAG(&htim1, TIM_FLAG_UPDATE);
-  HAL_NVIC_ClearPendingIRQ(TIM1_UP_IRQn);
+  g_length = g_sent = 0U;
+  g_command_length = g_discard = g_scope = 0U;
   g_last_send = HAL_GetTick();
-  g_sampling_ready = 1U;
-  if (HAL_TIM_Base_Start_IT(&htim1) != HAL_OK)
-  {
-    g_sampling_ready = 0U;
-    Error_Handler();
-  }
+}
+/* 定点速度：0.001 原始脉冲/0.5 ms，不引入浮点 printf。 */
+static void speed_field(int32_t milli)
+{
+  uint32_t magnitude = milli < 0 ? 0U - (uint32_t)milli : (uint32_t)milli;
+  if (milli < 0) { append('-'); }
+  number((int32_t)(magnitude / 1000U));
+  append('.');
+  append((char)('0' + magnitude / 100U % 10U));
+  append((char)('0' + magnitude / 10U % 10U));
+  append((char)('0' + magnitude % 10U));
+  append(',');
+}
+static void response_telemetry(void)
+{
+  Motor_Id id = (Motor_Id)(g_scope - 1U);
+  Motor_SpeedSample sample = {0};
+  (void)Motor_GetSpeedSample(id, &sample);
+  append('f'); append('w'); append(':');
+  /* 无额外采样数组：时间戳、2 ms 均速、速度目标、有符号实际 PWM。 */
+  number((int32_t)HAL_GetTick()); append(',');
+  speed_field(sample.speed_milli);
+  speed_field(sample.target_milli);
+  number(Motor_GetOutput(id)); append('\n');
 }
 static void telemetry(void)
 {
   Icm45686_Sample sample;
-  int32_t delta[2];
-  uint32_t saved = __get_PRIMASK();
   uint8_t gray;
-  __disable_irq();
-  delta[0] = g_delta[0]; delta[1] = g_delta[1];
-  __set_PRIMASK(saved);
   append('f'); append('w'); append(':');
   for (uint8_t i = 0U; i < 2U; i++)
   {
+    Motor_SpeedSample sample_speed = {0};
+    (void)Motor_GetSpeedSample((Motor_Id)i, &sample_speed);
     int16_t output = Motor_GetOutput((Motor_Id)i);
-    field(delta[i]);
+    pulse_field(sample_speed.display_counts); /* 最近完整 20 ms 窗口的均速，单位：脉冲/0.5 ms。 */
     field(Motor_GetDirection((Motor_Id)i));
     field(output < 0 ? -output : output);
-    field(0); /* PID 目标占空比：PID 尚未实现。 */
+    field(sample_speed.pwm_target < 0 ? -sample_speed.pwm_target : sample_speed.pwm_target);
   }
   gray = Grayscale_Read();
   /* 二进制文本按 bit7 到 bit0 输出；仍是一个 FireWater 数值通道。 */
@@ -175,9 +216,11 @@ void DebugSerial_Task(void)
         while (*suffix) { append(*suffix++); }
       }
     }
-    if (!g_length && (uint32_t)(HAL_GetTick() - g_last_send) >= 50U)
+    if (!g_length && (uint32_t)(HAL_GetTick() - g_last_send) >= (g_scope ? 5U : 50U))
     {
-      g_last_send = HAL_GetTick(); telemetry();
+      g_last_send = HAL_GetTick();
+      if (g_scope) { response_telemetry(); }
+      else { telemetry(); }
     }
   }
   if (g_sent < g_length)

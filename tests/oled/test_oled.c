@@ -123,6 +123,42 @@ int main(void)
   assert(OLED_ShowFourLines("A", NULL, "\xFF", "0123456789abcdefEXTRA") == OLED_OK);
   pump();
 
+  /* 临时 BUSY 保留请求，数据页被拒绝后重试不能跳过半个字模。 */
+  first = frame_count;
+  assert(OLED_ShowString(1, 1, "A", 2) == OLED_OK);
+  OLED_Task();
+  complete();
+  test_bus_busy = 1U;
+  OLED_Task();
+  assert(OLED_IsBusy() && OLED_IsReady() && pending == NULL);
+  now += 2U;
+  test_bus_busy = 0U;
+  pump();
+  assert(frame_count == first + 4U);
+  assert(memcmp(&frames[first + 1U][1], &F8X16[('A' - ' ') * 16], 8U) == 0);
+  assert(memcmp(&frames[first + 3U][1], &F8X16[('A' - ' ') * 16 + 8], 8U) == 0);
+
+  /* 开关屏命令也进入同一个异步状态机。 */
+  assert(OLED_OFF() == OLED_OK);
+  test_bus_busy = 1U;
+  OLED_Task();
+  assert(OLED_IsBusy() && pending == NULL);
+  test_bus_busy = 0U;
+  pump();
+  assert(OLED_ON() == OLED_OK);
+  pump();
+
+  /* BUSY 持续超过上限时结束任务，不无限重试。 */
+  assert(OLED_CLS() == OLED_OK);
+  test_bus_busy = 1U;
+  OLED_Task();
+  now += 20U;
+  OLED_Task();
+  assert(!OLED_IsBusy() && !OLED_IsReady() && OLED_GetLastError() == OLED_ERR_TIMEOUT);
+  test_bus_busy = 0U;
+  assert(OLED_Init() == OLED_OK);
+  pump();
+
   /* 禁止 ISR/关中断上下文启动或推进显示事务。 */
   test_ipsr = 1U;
   assert(OLED_CLS() == OLED_ERR_CONTEXT);

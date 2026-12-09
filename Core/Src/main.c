@@ -70,7 +70,7 @@ DMA_HandleTypeDef hdma_usart1_tx;
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_DMA_Init(void);
-static void MX_CAN_Init(void);
+void MX_CAN_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_SPI2_Init(void);
 static void MX_TIM1_Init(void);
@@ -84,6 +84,20 @@ static void MX_TIM3_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+static void OLED_TestPageTask(void)
+{
+  static uint8_t submitted;
+  /* 初始化为异步请求，完成后再提交四行 8×16 大字号提示页。 */
+  if (!submitted && OLED_IsReady() && !OLED_IsBusy())
+  {
+    if (OLED_ShowFourLines("OLED I2C TEST", "STM32F103C8T6",
+                           "128x64  I2C1", "400kHz  0x3C") == OLED_OK)
+    {
+      submitted = 1U;
+    }
+  }
+}
 
 /* USER CODE END 0 */
 
@@ -117,7 +131,6 @@ int main(void)
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_DMA_Init();
-  MX_CAN_Init();
   MX_I2C1_Init();
   MX_SPI2_Init();
   MX_TIM1_Init();
@@ -133,7 +146,6 @@ int main(void)
   {
     Error_Handler();
   }
-  UART_Init();
   if (UART_Open(UART_P1) != UART_OK)
   {
     Error_Handler();
@@ -152,10 +164,10 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    Motor_Task();
-    UART_Task();
     DebugSerial_Task();
+    UART_Task();
     OLED_Task();
+    OLED_TestPageTask();
   }
   /* USER CODE END 3 */
 }
@@ -204,7 +216,7 @@ void SystemClock_Config(void)
   * @param None
   * @retval None
   */
-static void MX_CAN_Init(void)
+void MX_CAN_Init(void)
 {
 
   /* USER CODE BEGIN CAN_Init 0 */
