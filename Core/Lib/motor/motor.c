@@ -27,8 +27,8 @@ typedef struct
   int32_t target;
   int32_t kp;
   int32_t ki;
-  int32_t previous_error;
-  int32_t output_milli;
+  int32_t integral_milli;
+  int32_t feedforward_milli;
   int16_t window[MOTOR_SPEED_WINDOW_TICKS];
   int16_t pwm_target;
   uint16_t previous_count;
@@ -41,6 +41,26 @@ static volatile bool g_ready;
 static uint8_t g_window_index;
 static uint8_t g_control_ticks;
 static uint8_t g_display_ticks;
+
+#ifdef MOTOR_TUNING_TRACE
+/* 仅调参构建启用：停机后经SWD读出，正式构建不占代码或RAM。 */
+typedef struct
+{
+  int32_t speed_milli;
+  int16_t pwm;
+  uint16_t elapsed_ms;
+} Motor_TracePoint;
+
+volatile struct
+{
+  uint32_t count;
+  uint32_t motor;
+  int32_t target;
+  int32_t initial_speed;
+  uint32_t trigger_ms;
+  Motor_TracePoint points[256];
+} g_motor_trace;
+#endif
 
 extern TIM_HandleTypeDef htim1;
 
@@ -178,8 +198,8 @@ Motor_Result Motor_SetOutput(Motor_Id id, int16_t value)
   __disable_irq();
   g_speed[id].enabled = false;
   g_speed[id].target = 0;
-  g_speed[id].output_milli = 0;
-  g_speed[id].previous_error = 0;
+  g_speed[id].integral_milli = 0;
+  g_speed[id].feedforward_milli = 0;
   g_speed[id].pwm_target = 0;
   set_output((uint8_t)id, value);
   __set_PRIMASK(saved);
@@ -247,6 +267,27 @@ static inline int32_t limit_output(int32_t value)
   return value;
 }
 
+/* 只在设置目标时计算，输出单位为PWM千分比的1/1000。
+ * 反向未标定，不套用正向模型；零/低速不引入截距导致的输出跳变。 */
+static int32_t speed_feedforward(uint8_t id, int32_t target)
+{
+  int32_t slope, offset, output;
+
+  if (target <= MOTOR_FF_START_SPEED_MILLI)
+  {
+    return 0;
+  }
+  slope = id == MOTOR_1 ? MOTOR1_FF_SLOPE_Q100000 : MOTOR2_FF_SLOPE_Q100000;
+  offset = id == MOTOR_1 ? MOTOR1_FF_OFFSET_Q100000 : MOTOR2_FF_OFFSET_Q100000;
+  output = limit_output((slope * target + offset) / 100);
+  if (target < MOTOR_FF_FULL_SPEED_MILLI)
+  {
+    output = output * (target - MOTOR_FF_START_SPEED_MILLI) /
+        (MOTOR_FF_FULL_SPEED_MILLI - MOTOR_FF_START_SPEED_MILLI);
+  }
+  return output;
+}
+
 /* 计算 (int64_t)gain * value / (1000 * extra_div)，钳位至 [-2000000, +2000000]。
  * 使用 32x32->64 硬件乘法与 32 位硬件 UDIV，彻底消除 64 位软除法库 __udivmoddi4。
  */
@@ -280,10 +321,26 @@ static int32_t scale_gain_clamped(uint32_t gain, int32_t value, uint32_t extra_d
   return (value < 0) ? -(int32_t)step1 : (int32_t)step1;
 }
 
+static int32_t speed_proportional(uint8_t id, int32_t kp, int32_t target, int32_t error)
+{
+  uint32_t gain = (uint32_t)kp;
+  if ((target > 0 && error < 0) || (target < 0 && error > 0))
+  {
+    uint32_t magnitude = error < 0 ? (0U - (uint32_t)error) : (uint32_t)error;
+    uint32_t extra = id == MOTOR_1 ? MOTOR1_BRAKE_GAIN_EXTRA_PERCENT : MOTOR2_BRAKE_GAIN_EXTRA_PERCENT;
+    if (magnitude > MOTOR_BRAKE_BLEND_SPEED_MILLI)
+    {
+      magnitude = MOTOR_BRAKE_BLEND_SPEED_MILLI;
+    }
+    gain = gain * (1000U + magnitude * extra * 10U / MOTOR_BRAKE_BLEND_SPEED_MILLI) / 1000U;
+  }
+  return scale_gain_clamped(gain, error, 1U);
+}
+
 static void speed_control(uint8_t id)
 {
   Motor_SpeedState *s = &g_speed[id];
-  int32_t error, proportional, integral, base;
+  int32_t error, proportional, integral_step, integral, base;
 
   if (!s->enabled)
   {
@@ -293,23 +350,34 @@ static void speed_control(uint8_t id)
   error = s->target - s->speed_milli;
   if (g_motor[id].settle_ticks != 0U)
   {
-    /* 换向等待不累积 PI 输出，避免等待期间积累饱和。 */
-    s->previous_error = error;
-    s->output_milli = 0;
+    /* 执行器等待时冻结积分，恢复后按最新误差计算位置式比例项。 */
     s->pwm_target = 0;
     return;
   }
 
-  proportional = scale_gain_clamped((uint32_t)s->kp, error - s->previous_error, 1U);
-  integral = scale_gain_clamped((uint32_t)s->ki, error, MOTOR_CONTROL_HZ);
-  base = limit_output(s->output_milli + proportional);
-  if ((base == 1000000 && error > 0) || (base == -1000000 && error < 0))
+  proportional = speed_proportional(id, s->kp, s->target, error);
+  integral_step = scale_gain_clamped((uint32_t)s->ki, error, MOTOR_CONTROL_HZ);
+  integral = limit_output(s->integral_milli + integral_step);
+  base = s->feedforward_milli + proportional;
+  /* 积分最多推进到总输出的限幅边界；已饱和则冻结，允许反向积分解饱和。 */
+  if (base + integral > 1000000 && integral_step > 0)
   {
-    integral = 0;
+    integral = 1000000 - base;
+    if (integral < s->integral_milli)
+    {
+      integral = s->integral_milli;
+    }
   }
-  s->output_milli = limit_output(base + integral);
-  s->previous_error = error;
-  s->pwm_target = (int16_t)(s->output_milli / 1000);
+  else if (base + integral < -1000000 && integral_step < 0)
+  {
+    integral = -1000000 - base;
+    if (integral > s->integral_milli)
+    {
+      integral = s->integral_milli;
+    }
+  }
+  s->integral_milli = integral;
+  s->pwm_target = (int16_t)(limit_output(base + integral) / 1000);
   set_output(id, s->pwm_target);
 }
 
@@ -371,6 +439,17 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     {
       speed_control(i);
     }
+#ifdef MOTOR_TUNING_TRACE
+    if (g_motor_trace.target != 0 && g_motor_trace.count < 256U)
+    {
+      uint32_t index = g_motor_trace.count;
+      uint8_t id = (uint8_t)g_motor_trace.motor;
+      g_motor_trace.points[index].speed_milli = g_speed[id].speed_milli;
+      g_motor_trace.points[index].pwm = g_motor[id].applied;
+      g_motor_trace.points[index].elapsed_ms = (uint16_t)(HAL_GetTick() - g_motor_trace.trigger_ms);
+      g_motor_trace.count = index + 1U;
+    }
+#endif
   }
 }
 
@@ -399,12 +478,19 @@ Motor_Result Motor_SetSpeed(Motor_Id id, int32_t target_milli)
   if (!s->enabled || ((target_milli > 0) != (s->target > 0)))
   {
     set_output((uint8_t)id, 0);
-    s->previous_error = 0;
-    s->output_milli = 0;
+    s->integral_milli = 0;
     s->pwm_target = 0;
   }
   s->target = target_milli;
+  s->feedforward_milli = speed_feedforward((uint8_t)id, target_milli);
   s->enabled = true;
+#ifdef MOTOR_TUNING_TRACE
+  g_motor_trace.count = 0U;
+  g_motor_trace.motor = (uint32_t)id;
+  g_motor_trace.target = target_milli;
+  g_motor_trace.initial_speed = s->speed_milli;
+  g_motor_trace.trigger_ms = HAL_GetTick();
+#endif
   __set_PRIMASK(saved);
   return MOTOR_OK;
 }
@@ -427,8 +513,12 @@ Motor_Result Motor_SetSpeedGains(Motor_Id id, int32_t kp_milli, int32_t ki_milli
   __disable_irq();
   g_speed[id].kp = kp_milli;
   g_speed[id].ki = ki_milli;
-  g_speed[id].previous_error = g_speed[id].target - g_speed[id].speed_milli;
-  g_speed[id].output_milli = (int32_t)g_motor[id].applied * 1000;
+  /* 调参时匹配当前实际输出，减小比例增益变化造成的PWM跳变。
+   * 尚未启用时不植入积分偏置；启用/目标换向会重新清零积分。 */
+  g_speed[id].integral_milli = g_speed[id].enabled ? limit_output(
+      (int32_t)g_motor[id].applied * 1000 - g_speed[id].feedforward_milli -
+      speed_proportional((uint8_t)id, kp_milli, g_speed[id].target,
+          g_speed[id].target - g_speed[id].speed_milli)) : 0;
   __set_PRIMASK(saved);
   return MOTOR_OK;
 }

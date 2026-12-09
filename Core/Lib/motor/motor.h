@@ -12,14 +12,16 @@ typedef struct
   int32_t speed_milli;         /* 2 ms 滑动均速，单位：0.001 原始脉冲/0.5 ms。 */
   int32_t display_counts;      /* 最近完整 20 ms 的正交计数和，仅用于显示。 */
   int32_t target_milli;
-  int16_t pwm_target;          /* PI 请求的有符号占空比，千分比。 */
+  int16_t pwm_target;          /* 位置式PI与分段前馈的总请求，有符号千分比。 */
   uint8_t enabled;
 } Motor_SpeedSample;
 Motor_Result Motor_Init(void);
 /* 设置接口从前台调用；采样、换向和 PI 由 TIM1 统一推进。
- * 非零目标启用 PI；零目标关闭并停止。每路独立，目标单位同 speed_milli。 */
+ * 非零目标启用位置式PI；零目标关闭并停止。每路独立，目标单位同speed_milli。
+ * 正向50..100 mm/s渐入前馈，>=100 mm/s全量；反向只用PI。 */
 Motor_Result Motor_SetSpeed(Motor_Id id, int32_t target_milli);
-/* Kp、Ki 均放大 1000 倍；Ki 使用每秒增益，内部按 1 ms 积分。 */
+/* Kp为基础比例，超速时按配置平滑增强制动；Kp、Ki均放大1000倍。
+ * Ki使用每秒增益，内部按1 ms积分。 */
 Motor_Result Motor_SetSpeedGains(Motor_Id id, int32_t kp_milli, int32_t ki_milli);
 Motor_Result Motor_GetSpeedSample(Motor_Id id, Motor_SpeedSample *sample);
 /* 手动输出会关闭该路速度 PI。输出范围 -1000 至 +1000 千分比；正负代表逻辑方向，零仅将 PWM 归零。 */
