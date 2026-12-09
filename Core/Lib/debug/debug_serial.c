@@ -12,7 +12,7 @@
 /* 编码器采样与 PI 在 motor 模块执行；这里仅处理命令和 20 Hz 遥测。 */
 #define ENCODER_WINDOW_SAMPLES MOTOR_DISPLAY_WINDOW_TICKS
 #define ENCODER_COUNTS_PER_PULSE 4U
-static char g_tx[224], g_command[48];
+static char g_tx[128], g_command[48];
 static uint16_t g_length, g_sent;
 static uint8_t g_command_length, g_discard;
 static uint32_t g_last_send;
@@ -68,49 +68,85 @@ static bool read_integer(char **cursor, int32_t *out)
 }
 static void command(void)
 {
-  char *args = strchr(g_command, ' ');
-  if (args == NULL)
-  {
-    if (strcmp(g_command, "stop") == 0) { Motor_StopAll(); }
-    return;
-  }
-  *args++ = '\0';
+  char *cmd = g_command;
+  char *args;
   int32_t values[3];
   uint8_t count = 0U;
+
+  while (*cmd == ' ' || *cmd == '\t')
+  {
+    cmd++;
+  }
+  if (*cmd == '\0')
+  {
+    return;
+  }
+
+  args = cmd;
+  while (*args != '\0' && *args != ' ' && *args != '\t')
+  {
+    args++;
+  }
+  if (*args != '\0')
+  {
+    *args++ = '\0';
+  }
+
   for (;;)
   {
-    while (*args == ' ' || *args == '\t') { args++; }
-    if (*args == '\0') { break; }
-    if (count == 3U || !read_integer(&args, &values[count])) { return; }
+    while (*args == ' ' || *args == '\t')
+    {
+      args++;
+    }
+    if (*args == '\0')
+    {
+      break;
+    }
+    if (count == 3U || !read_integer(&args, &values[count]))
+    {
+      return;
+    }
     count++;
+  }
+
+  if (count == 0U)
+  {
+    if (strcmp(cmd, "stop") == 0)
+    {
+      Motor_StopAll();
+    }
+    return;
   }
   if (count == 1U)
   {
     int32_t value = values[0];
-    if (strcmp(g_command, "scope") == 0 && value >= 0 && value <= 2)
+    if (strcmp(cmd, "scope") == 0 && value >= 0 && value <= 2)
     {
       g_scope = (uint8_t)value;
       g_last_send = HAL_GetTick();
     }
     else if (value == 0 || value == 1)
     {
-      if (strcmp(g_command, "led") == 0) { LED_Set(value != 0); }
-      else if (strcmp(g_command, "buzzer") == 0) { Buzzer_Set(value != 0); }
+      if (strcmp(cmd, "led") == 0) { LED_Set(value != 0); }
+      else if (strcmp(cmd, "buzzer") == 0) { Buzzer_Set(value != 0); }
     }
     return;
   }
-  if (count < 2U || values[0] < 1 || values[0] > MOTOR_COUNT) { return; }
+  if (count < 2U || values[0] < 1 || values[0] > MOTOR_COUNT)
+  {
+    return;
+  }
   Motor_Id id = (Motor_Id)(values[0] - 1);
-  if (count == 2U && strcmp(g_command, "motor") == 0 &&
+  if (count == 2U && strcmp(cmd, "motor") == 0 &&
       values[1] >= -1000 && values[1] <= 1000)
   {
     (void)Motor_SetOutput(id, (int16_t)values[1]);
   }
-  else if (count == 2U && strcmp(g_command, "speed") == 0)
+  else if (count == 2U && strcmp(cmd, "speed") == 0)
   {
     (void)Motor_SetSpeed(id, values[1]);
   }
-  else if (count == 3U && strcmp(g_command, "pi") == 0)
+  else if (count == 3U && strcmp(cmd, "pi") == 0)
   {
     (void)Motor_SetSpeedGains(id, values[1], values[2]);
   }
@@ -183,10 +219,12 @@ static void telemetry(void)
 }
 void DebugSerial_Task(void)
 {
-  uint8_t byte;
+  uint8_t rx_chunk[32];
+  uint16_t rx_count = UART_Read(UART_P1, rx_chunk, sizeof(rx_chunk));
   uint16_t written = 0U;
-  for (uint8_t budget = 0U; budget < 32U && UART_Read(UART_P1, &byte, 1U) == 1U; budget++)
+  for (uint16_t i = 0U; i < rx_count; i++)
   {
+    uint8_t byte = rx_chunk[i];
     if (byte == '\r' || byte == '\n')
     {
       if (!g_discard && g_command_length)

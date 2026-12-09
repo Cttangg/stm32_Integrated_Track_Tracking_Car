@@ -3,11 +3,11 @@
 
 void IndicatorPort_SetLED(bool on)
 {
-  HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+  LED_GPIO_Port->BSRR = on ? (uint32_t)LED_Pin : ((uint32_t)LED_Pin << 16U);
 }
 
 void IndicatorPort_SetBuzzer(bool on)
 {
   /* 有源蜂鸣器，高电平持续鸣叫，不需要 PWM。 */
-  HAL_GPIO_WritePin(BUZZER_GPIO_Port, BUZZER_Pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+  BUZZER_GPIO_Port->BSRR = on ? (uint32_t)BUZZER_Pin : ((uint32_t)BUZZER_Pin << 16U);
 }

@@ -175,7 +175,7 @@ OLED_Result OLED_Init(void)
 
 void OLED_Task(void)
 {
-  if (!OLEDPort_IsForeground() || g_job == JOB_NONE)
+  if (g_job == JOB_NONE || !OLEDPort_IsForeground())
   {
     return;
   }
@@ -197,41 +197,54 @@ void OLED_Task(void)
   switch (g_phase)
   {
     case PHASE_DELAY:
-      if (!g_retrying && (uint32_t)(OLEDPort_Now() - g_delay_start) < OLED_POWER_ON_DELAY_MS)
+      if (!g_retrying)
       {
-        return;
+        if ((uint32_t)(OLEDPort_Now() - g_delay_start) < OLED_POWER_ON_DELAY_MS)
+        {
+          return;
+        }
+        g_frame[0] = 0x00U;
+        memcpy(&g_frame[1], g_init_commands, sizeof(g_init_commands));
       }
-      g_frame[0] = 0x00U;
-      memcpy(&g_frame[1], g_init_commands, sizeof(g_init_commands));
       send((uint16_t)(sizeof(g_init_commands) + 1U), PHASE_POSITION);
       break;
 
     case PHASE_POSITION:
-    {
-      uint8_t x = (uint8_t)(g_x + OLED_COLUMN_OFFSET);
-      g_frame[0] = 0x00U;
-      g_frame[1] = (uint8_t)(0xB0U + g_page);
-      g_frame[2] = (uint8_t)(x & 0x0FU);
-      g_frame[3] = (uint8_t)(0x10U | (x >> 4));
+      if (!g_retrying)
+      {
+        uint8_t x = (uint8_t)(g_x + OLED_COLUMN_OFFSET);
+        g_frame[0] = 0x00U;
+        g_frame[1] = (uint8_t)(0xB0U + g_page);
+        g_frame[2] = (uint8_t)(x & 0x0FU);
+        g_frame[3] = (uint8_t)(0x10U | (x >> 4));
+      }
       send(4U, PHASE_DATA);
       break;
-    }
 
     case PHASE_DATA:
     {
       uint16_t length = (g_job == JOB_TEXT) ?
           (uint16_t)(g_text_length * (g_size == 2U ? 8U : 6U)) : OLED_WIDTH;
       uint8_t next;
-      render_page();
+      if (!g_retrying)
+      {
+        render_page();
+      }
       next = (g_page + 1U < g_page_end) ? PHASE_POSITION :
           (g_job == JOB_INIT ? PHASE_ON : PHASE_FINISH);
-      if (send((uint16_t)(length + 1U), next)) { g_page++; }
+      if (send((uint16_t)(length + 1U), next))
+      {
+        g_page++;
+      }
       break;
     }
 
     case PHASE_ON:
-      g_frame[0] = 0x00U;
-      g_frame[1] = 0xAFU;
+      if (!g_retrying)
+      {
+        g_frame[0] = 0x00U;
+        g_frame[1] = 0xAFU;
+      }
       send(2U, PHASE_FINISH);
       break;
 

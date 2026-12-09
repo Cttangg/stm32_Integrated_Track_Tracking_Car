@@ -22,9 +22,9 @@ _Static_assert((UART_TX_RING_SIZE & UART_TX_RING_MASK) == 0U, "TX ring size must
 
 typedef struct
 {
-  uint8_t rx_dma_buf[UART_RX_DMA_SIZE];
-  uint8_t rx_buf[UART_RX_RING_SIZE];
-  uint8_t tx_buf[UART_TX_RING_SIZE];
+  uint32_t rx_rearm_at_ms;
+  uint32_t tx_retry_at_ms;
+  UART_Stats stats;
 
   volatile uint16_t rx_write;
   volatile uint16_t rx_read;
@@ -33,13 +33,12 @@ typedef struct
   volatile uint16_t tx_read;
   volatile uint16_t tx_dma_len;
 
-  uint16_t rx_rearm_attempts;
-  uint32_t rx_rearm_at_ms;
-  uint32_t tx_retry_at_ms;
-
-  UART_Stats stats;
+  uint8_t rx_dma_buf[UART_RX_DMA_SIZE];
+  uint8_t rx_buf[UART_RX_RING_SIZE];
+  uint8_t tx_buf[UART_TX_RING_SIZE];
 
   uint8_t opened;
+  uint8_t rx_rearm_attempts;
   volatile uint8_t tx_busy;
   volatile uint8_t tx_recover_pending;
   volatile uint8_t rx_rearm_pending;
@@ -92,7 +91,7 @@ static void tx_kick(void)
 {
   uint16_t r, w, contig;
 
-  if (!g_uart.opened || g_uart.tx_busy)
+  if (!g_uart.opened || g_uart.tx_busy || g_uart.tx_recover_pending)
   {
     return;
   }
@@ -160,7 +159,10 @@ UART_Status UART_Close(UART_Port port)
   g_uart.opened = 0U;
   g_uart.tx_busy = 0U;
   g_uart.tx_dma_len = 0U;
+  g_uart.tx_recover_pending = 0U;
+  g_uart.tx_retry_at_ms = 0U;
   g_uart.rx_rearm_pending = 0U;
+  g_uart.rx_rearm_at_ms = 0U;
   g_uart.rx_write = g_uart.rx_read = 0U;
   g_uart.tx_write = g_uart.tx_read = 0U;
   return UART_OK;
@@ -266,14 +268,10 @@ uint16_t UART_Read(UART_Port port, uint8_t *buf, uint16_t max_len)
 
 void UART_Task(void)
 {
-  uint32_t now;
-
   if (!g_uart.opened)
   {
     return;
   }
-
-  now = HAL_GetTick();
 
   if (g_uart.tx_recover_pending)
   {
@@ -287,34 +285,38 @@ void UART_Task(void)
     }
   }
 
-  if (g_uart.rx_rearm_pending && (int32_t)(now - g_uart.rx_rearm_at_ms) >= 0)
+  if (g_uart.rx_rearm_pending)
   {
-    HAL_StatusTypeDef st = HAL_ERROR;
-    if (HAL_UART_AbortReceive(&huart1) == HAL_OK)
+    uint32_t now = HAL_GetTick();
+    if ((int32_t)(now - g_uart.rx_rearm_at_ms) >= 0)
     {
-      uint32_t primask = __get_PRIMASK();
-      __disable_irq();
-      st = HAL_UARTEx_ReceiveToIdle_DMA(&huart1, g_uart.rx_dma_buf, UART_RX_DMA_SIZE);
+      HAL_StatusTypeDef st = HAL_ERROR;
+      if (HAL_UART_AbortReceive(&huart1) == HAL_OK)
+      {
+        uint32_t primask = __get_PRIMASK();
+        __disable_irq();
+        st = HAL_UARTEx_ReceiveToIdle_DMA(&huart1, g_uart.rx_dma_buf, UART_RX_DMA_SIZE);
+        if (st == HAL_OK)
+        {
+          g_uart.rx_last_pos = 0U;
+          g_uart.rx_at_boundary = 0U;
+        }
+        __set_PRIMASK(primask);
+      }
       if (st == HAL_OK)
       {
-        g_uart.rx_last_pos = 0U;
-        g_uart.rx_at_boundary = 0U;
+        g_uart.rx_rearm_pending = 0U;
+        g_uart.rx_rearm_attempts = 0U;
+        g_uart.rx_rearm_at_ms = 0U;
       }
-      __set_PRIMASK(primask);
-    }
-    if (st == HAL_OK)
-    {
-      g_uart.rx_rearm_pending = 0U;
-      g_uart.rx_rearm_attempts = 0U;
-      g_uart.rx_rearm_at_ms = 0U;
-    }
-    else
-    {
-      if (g_uart.rx_rearm_attempts < 0xFFFFU)
+      else
       {
-        g_uart.rx_rearm_attempts++;
+        if (g_uart.rx_rearm_attempts < 6U)
+        {
+          g_uart.rx_rearm_attempts++;
+        }
+        g_uart.rx_rearm_at_ms = now + ((g_uart.rx_rearm_attempts > 5U) ? 50U : 2U);
       }
-      g_uart.rx_rearm_at_ms = now + ((g_uart.rx_rearm_attempts > 5U) ? 50U : 2U);
     }
   }
 

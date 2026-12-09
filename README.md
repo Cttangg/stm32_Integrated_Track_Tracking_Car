@@ -1,8 +1,8 @@
 # STM32 循迹小车固件工程
 
-基于 **STM32F103C8T6**（Cortex-M3 @ 72 MHz，64 KB Flash / 20 KB RAM）、STM32Cube HAL 与 C11 构建的双电机循迹小车底层固件工程。
+基于 **STM32F103C8T6**（Cortex-M3 @ 72 MHz，64 KB Flash / 20 KB RAM）、STM32Cube HAL 与 C11 构建的双电机循迹小车固件工程。
 
-当前版本已完成核心外设驱动的非阻塞/低开销整合（调试串口、ICM45686 六轴 IMU、异步 OLED、四路按键与八路灰度传感器）；电机闭环控制与循迹状态机将在后续阶段接入。
+当前版本已完成基础外设驱动与**双路独立速度 PI 闭环**整合（双电机 PWM/编码器/速度 PI、串口指令与 VOFA+ 遥测、CAN1 通用驱动、声光指示、ICM45686 六轴 IMU、异步 OLED、四路按键与八路灰度传感器）；姿态解算、循迹转向外环及任务状态机将在后续阶段接入。
 
 ---
 
@@ -12,27 +12,32 @@
 
 | 路径 | 状态 | 职责与运行机制 |
 | --- | --- | --- |
-| `Core/Lib/uart.c/.h` | 已接入 | **USART1 调试串口**：RX DMA 循环接收 + 块拷贝入环，TX 1024 B 环形连续段零拷贝 DMA 直发；支持可插拔帧协议解析，主循环运行 `UART_Task()` |
-| `Core/Lib/imu/` | 已接入 | **ICM45686 六轴 IMU**：SPI2 寄存器级高速读写，SysTick 每 5 ms（200 Hz）采样并完成整型物理量换算（mg / mdps / m℃），主循环通过 `Icm45686_GetLatest()` 无锁/短临界区读取快照 |
-| `Core/Lib/oled/` | 已接入 | **0.96 寸 OLED 显示**：I2C1 400 kHz 中断异步分页状态机，仅占用 129 B 页发送帧与 64 B 文本缓冲（无 1 KB 全屏显存开销），主循环运行 `OLED_Task()` |
+| `Core/Lib/motor/` | 已接入 | **双电机、编码器与速度 PI**：TIM4 20 kHz PWM + 2 ms 换向死区保护；TIM2/TIM3 四倍频硬件计数；TIM1 每 0.5 ms（2 kHz，最高优先级）采样累加 64 位总里程与 2 ms/20 ms 滑动窗口，1 kHz 执行纯 32 位硬件算术增量式速度 PI |
+| `Core/Lib/debug/` | 已接入 | **串口调试与遥测**：支持 `stop`、`motor`、`speed`、`pi`、`scope`、`led`、`buzzer` 指令；20 Hz 综合遥测或 200 Hz 单电机 5 ms 示波模式（VOFA+ `FireWater` 格式） |
+| `Core/Lib/uart.c/.h` | 已接入 | **USART1 调试串口**：RX DMA 循环接收 + 块拷贝入环，TX 512 B 环形连续段零拷贝 DMA 直发，主循环 `UART_Task()` 统一推进 |
+| `Core/Lib/can_bus/` | 已实现 | **通用 CAN1 驱动**：500 kbps，标准数据帧收发软队列、14 组掩码过滤器、3 邮箱超时中止与孤儿槽位防死锁回收（按需调用 `MX_CAN_Init()` 启动） |
+| `Core/Lib/imu/` | 已接入 | **ICM45686 六轴 IMU**：SPI2 寄存器级高速读写，SysTick 每 5 ms（200 Hz）采样并完成整型物理量换算（mg / mdps / m℃），主循环通过 `Icm45686_GetLatest()` 短临界区读取快照 |
+| `Core/Lib/oled/` | 已接入 | **0.96 寸 OLED 显示**：I2C1 400 kHz 中断异步分页状态机，带 BUSY 自动有限重试，仅占 129 B 页帧与 64 B 文本缓冲，主循环运行 `OLED_Task()` |
 | `Core/Lib/key/` | 已接入 | **四路按键输入**：KEY1～KEY3 双边沿 EXTI 唤醒 + KEY4 轮询，SysTick 1 ms 倒计时消抖（空闲零关中断快速路径）与事件队列 |
-| `Core/Lib/grayscale/` | 已实现 | **八路灰度传感器**：基于 Cortex-M3 `RBIT` 单周期硬件位反转指令无分支提取 8 路探头位图，支持通道极性翻转掩码与全黑/全白内联判别 |
+| `Core/Lib/grayscale/` | 已接入 | **八路灰度传感器**：基于 Cortex-M3 `RBIT` 单周期硬件位反转指令无分支提取 8 路探头位图，支持通道极性翻转掩码与全黑/全白内联判别 |
+| `Core/Lib/indicator/` | 已接入 | **声光指示器**：板载 LED 与有源蜂鸣器寄存器级非阻塞开关控制 |
 | `Core/Src/`、`Core/Inc/` | 已生成 | CubeMX 系统时钟（72 MHz）、外设初始化及中断入口（自定义代码严格位于 `USER CODE` 区） |
-| `tests/`、`docs/` | 已配套 | 基于原生 GCC 的主机端 HAL 桩单元测试、硬件绑定与驱动迁移说明 |
+| `tests/`、`docs/` | 已配套 | 基于原生 GCC 的主机端 HAL 桩单元测试（IMU / OLED / UART）、硬件绑定与驱动迁移说明 |
 
 ---
 
-## 外设与引脚速查
+## 外设与中断优先级速查
 
-| 外设模块 | MCU 资源与引脚绑定 | 中断 / 调度配置 |
+| 外设模块 | MCU 资源与引脚绑定 | 中断优先级 / 调度配置 |
 | --- | --- | --- |
-| 调试串口 | `USART1`：PA9 (TX)、PA10 (RX) | `DMA1_Ch4/5` + `USART1_IRQn`（优先级 0），`UART_Task()` |
-| OLED 屏幕 | `I2C1`：PB6 (SCL)、PB7 (SDA)，默认地址 `0x3C` | `I2C1_EV/ER_IRQn`（优先级 1），`OLED_Task()` |
-| ICM45686 | `SPI2`：PB12 (CS)、PB13 (SCK)、PB14 (MISO)、PB15 (MOSI) | `SysTick`（优先级 15）每 5 ms 采样，DWT 微秒超时保护 |
-| 四路按键 | KEY1～3：PC13、PC14、PC15；KEY4：PA15 | `EXTI15_10_IRQn`（优先级 2）+ `SysTick` 1 ms 消抖 |
+| 双电机与编码器 | 电机 1：PB9 (`TIM4_CH4`)、PA8 (`DIR1`)、PA0/PA1 (`TIM2`)<br>电机 2：PB8 (`TIM4_CH3`)、PB5 (`DIR2`)、PA6/PA7 (`TIM3`) | `TIM1_UP_IRQn`（**优先级 0**，2 kHz 采样 / 1 kHz 速度 PI），20 kHz PWM |
+| 调试串口 | `USART1`：PA9 (TX)、PA10 (RX) | `DMA1_Ch4/5` + `USART1_IRQn`（**优先级 1**），`UART_Task()` / `DebugSerial_Task()` |
+| OLED 屏幕 | `I2C1`：PB6 (SCL)、PB7 (SDA)，默认地址 `0x3C` | `I2C1_EV/ER_IRQn`（**优先级 2**），`OLED_Task()` |
+| 四路按键 | KEY1～3：PC13、PC14、PC15；KEY4：PA15 | `EXTI15_10_IRQn`（**优先级 3**）+ `SysTick` 1 ms 消抖 |
+| CAN 总线 | `CAN1`：PA11 (RX)、PA12 (TX)，500 kbps | `CAN1_TX/RX0/SCE_IRQn`（**优先级 4**），`CanBus_Task()` |
+| ICM45686 | `SPI2`：PB12 (CS)、PB13 (SCK)、PB14 (MISO)、PB15 (MOSI) | `SysTick`（**优先级 15**）每 5 ms 采样，DWT 微秒超时保护 |
 | 八路灰度 | PIN0～7（左→右）：PB11、PB10、PB1、PB0、PA5、PA4、PA3、PA2 | GPIO 输入直读（bit0 对应车头最左侧 PIN0） |
-| 双电机预留 | 电机 1：PB9 (`TIM4_CH4`)、PA8 (`DIR1`)、PA0/PA1 (`TIM2`)<br>电机 2：PB8 (`TIM4_CH3`)、PB5 (`DIR2`)、PA6/PA7 (`TIM3`) | 仅完成 GPIO 基础配置，定时器与闭环待接入 |
-| 声光与总线预留 | `BUZZER`：PB3，`LED`：PB4；`CAN1`：PA11/PA12；`TIM1` | 已生成基础初始化，上层驱动待接入 |
+| 声光指示 | `BUZZER`：PB3，`LED`：PB4 | GPIO 推挽输出，上电默认关闭 |
 
 ---
 
@@ -43,11 +48,11 @@
 确保 `cmake`（3.22+）、`ninja` 与 `arm-none-eabi-gcc` 已加入 `PATH`（STM32Cube 工具链通常位于 `%LOCALAPPDATA%\stm32cube\bundles\`），在工程根目录执行：
 
 ```powershell
-# Debug 构建（生成 compile_commands.json 供 clangd 索引）
+# Debug 构建（-O2 -g3，生成 compile_commands.json 供 clangd 索引）
 cmake --preset Debug
 cmake --build --preset Debug
 
-# Release 构建（-Os 体积与效率优化）
+# Release 构建（-Os -g0 体积与效率优化）
 cmake --preset Release
 cmake --build --preset Release
 ```
@@ -58,8 +63,8 @@ cmake --build --preset Release
 
 | 构建预设 | Flash 占用 (64 KB) | RAM 占用 (20 KB) |
 | --- | ---: | ---: |
-| `Debug` (`-O0 -g3`) | 36,028 B (54.97%) | 4,144 B (20.23%) |
-| `Release` (`-Os -g0`) | 20,616 B (31.46%) | 4,144 B (20.23%) |
+| `Debug` (`-O2 -g3`) | 31,580 B (48.19%) | 4,328 B (21.13%) |
+| `Release` (`-Os -g0`) | 28,304 B (43.19%) | 4,320 B (21.09%) |
 
 ---
 
@@ -70,6 +75,7 @@ cmake --build --preset Release
 ```powershell
 powershell -ExecutionPolicy Bypass -File tests/imu/run_tests.ps1
 powershell -ExecutionPolicy Bypass -File tests/oled/run_tests.ps1
+powershell -ExecutionPolicy Bypass -File tests/uart/run_tests.ps1
 ```
 
 > 主机测试通过模拟寄存器与 HAL 回调验证协议状态机、数值换算、超时恢复及计数器回绕，上板后仍需结合真实总线波形与硬件时序验证。

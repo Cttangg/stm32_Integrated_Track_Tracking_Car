@@ -22,7 +22,8 @@
 _Static_assert((MOTOR1_ENCODER_SIGN == 1 || MOTOR1_ENCODER_SIGN == -1) &&
                (MOTOR2_ENCODER_SIGN == 1 || MOTOR2_ENCODER_SIGN == -1), "Invalid encoder sign");
 _Static_assert(MOTOR_CONTROL_DIVIDER > 0U && MOTOR_CONTROL_DIVIDER <= 255U &&
-               MOTOR_SAMPLE_HZ % MOTOR_CONTROL_DIVIDER == 0U, "Invalid control period");
+               MOTOR_SAMPLE_HZ % MOTOR_CONTROL_DIVIDER == 0U &&
+               MOTOR_CONTROL_HZ <= 2000U, "Invalid control period");
 _Static_assert(MOTOR_SPEED_WINDOW_TICKS > 0U && MOTOR_SPEED_WINDOW_TICKS <= 32U &&
                MOTOR_DISPLAY_WINDOW_TICKS > 0U && MOTOR_DISPLAY_WINDOW_TICKS <= 255U,
                "Invalid encoder windows");
