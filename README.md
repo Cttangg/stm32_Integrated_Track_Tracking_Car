@@ -22,6 +22,7 @@
 | `Core/Lib/oled/` | 已接入 | **0.96 寸 OLED 显示**：I2C1 400 kHz 中断异步分页状态机，带 BUSY 自动有限重试，仅占 129 B 页帧与 64 B 文本缓冲，主循环运行 `OLED_Task()` |
 | `Core/Lib/key/` | 已接入 | **四路按键输入**：KEY1～KEY3 双边沿 EXTI 唤醒 + KEY4 轮询，SysTick 1 ms 倒计时消抖（空闲零关中断快速路径）与事件队列 |
 | `Core/Lib/grayscale/` | 已接入 | **八路灰度传感器**：基于 Cortex-M3 `RBIT` 单周期硬件位反转指令无分支提取 8 路探头位图，支持通道极性翻转掩码与全黑/全白内联判别 |
+| `Core/Lib/line_track/` | 已接入 | **纯灰度循迹外环**：SysTick 1 ms 采样 + 3 拍多数表决，主循环 5 ms 定点 PD 差速与大偏差降速，经 `Motor_SetSpeed()` 驱动 1 ms 内环（待实机整定） |
 | `Core/Lib/indicator/` | 已接入 | **声光指示器**：板载 LED 与有源蜂鸣器寄存器级非阻塞开关控制 |
 | `Core/Src/`、`Core/Inc/` | 已生成 | CubeMX 系统时钟（72 MHz）、外设初始化及中断入口（自定义代码严格位于 `USER CODE` 区） |
 | `tests/`、`docs/` | 已配套 | 基于原生 GCC 的主机端 HAL 桩单元测试（IMU / OLED / UART）、硬件绑定与驱动迁移说明 |

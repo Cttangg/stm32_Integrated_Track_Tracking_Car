@@ -29,6 +29,7 @@
 #include "motor.h"
 #include "debug_serial.h"
 #include "indicator.h"
+#include "line_track.h"
 
 /* USER CODE END Includes */
 
@@ -167,6 +168,7 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     ImuAttitude_Task();
+    LineTrack_Task();
     DebugSerial_Task();
     UART_Task();
     OLED_Task();
