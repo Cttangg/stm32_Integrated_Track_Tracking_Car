@@ -30,6 +30,7 @@
 #include "debug_serial.h"
 #include "indicator.h"
 #include "line_track.h"
+#include "heading_hold.h"
 
 /* USER CODE END Includes */
 
@@ -169,6 +170,7 @@ int main(void)
     /* USER CODE BEGIN 3 */
     ImuAttitude_Task();
     LineTrack_Task();
+    HeadingHold_Task();
     DebugSerial_Task();
     UART_Task();
     OLED_Task();

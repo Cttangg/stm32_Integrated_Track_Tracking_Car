@@ -1,5 +1,6 @@
 #include "line_track.h"
 #include "line_track_config.h"
+#include "chassis_config.h"
 #include "grayscale.h"
 #include "motor.h"
 #include "main.h"
@@ -36,19 +37,6 @@ void Motor_StopAll(void)
   g_stop_all_calls++;
 }
 
-static void reset_env(void)
-{
-  LineTrack_Stop();
-  assert(LineTrack_SetGains(LINE_TRACK_KP_MILLI, LINE_TRACK_KD_MS));
-  g_tick = 100U;
-  g_gray = 0x18U;
-  g_motor_target[MOTOR_1] = 0;
-  g_motor_target[MOTOR_2] = 0;
-  g_set_speed_calls[MOTOR_1] = 0U;
-  g_set_speed_calls[MOTOR_2] = 0U;
-  g_stop_all_calls = 0U;
-}
-
 static void step_1ms(uint8_t gray)
 {
   g_gray = gray;
@@ -65,26 +53,70 @@ static void run_ms(uint32_t ms, uint8_t gray)
   }
 }
 
-static void test_start_and_bounds(void)
+static void reset_env(void)
+{
+  LineTrack_Stop();
+  assert(LineTrack_SetGains(LINE_TRACK_KP_MILLI, LINE_TRACK_KD_MS));
+  g_tick = 100U;
+  g_gray = 0x18U;
+  /* 先在空闲态把 3 拍表决历史稳定到居中 0x18。 */
+  run_ms(5U, 0x18U);
+  g_motor_target[MOTOR_1] = 0;
+  g_motor_target[MOTOR_2] = 0;
+  g_set_speed_calls[MOTOR_1] = 0U;
+  g_set_speed_calls[MOTOR_2] = 0U;
+  g_stop_all_calls = 0U;
+}
+
+static void test_idle_refresh(void)
+{
+  LineTrack_Status st;
+  reset_env();
+  run_ms(5U, 0x80U);
+  LineTrack_GetStatus(&st);
+  assert(st.state == LINE_TRACK_IDLE);
+  assert(st.bitmap == 0x80U);
+  assert(st.error_01mm == 350);
+  assert(st.dv_mmps == 0);
+  assert(g_set_speed_calls[MOTOR_1] == 0U);
+  assert(g_set_speed_calls[MOTOR_2] == 0U);
+}
+
+static void test_start_restart_and_bounds(void)
 {
   reset_env();
-  assert(!LineTrack_Start(199, 1000U));
-  assert(!LineTrack_Start(801, 1000U));
-  assert(!LineTrack_Start(600, 0U));
-  assert(!LineTrack_Start(600, 5001U));
+  assert(!LineTrack_Start(199));
+  assert(!LineTrack_Start(801));
 
-  assert(LineTrack_Start(600, 5000U));
+  assert(LineTrack_Start(600));
   assert(g_motor_target[MOTOR_1] == 20568);
   assert(g_motor_target[MOTOR_2] == 20568);
   assert(g_set_speed_calls[MOTOR_1] == 1U);
   assert(g_set_speed_calls[MOTOR_2] == 1U);
+
+  /* Stop 后再次 Start 必须重新下发电机目标。 */
+  LineTrack_Stop();
+  assert(LineTrack_Start(600));
+  assert(g_set_speed_calls[MOTOR_1] == 2U);
+  assert(g_set_speed_calls[MOTOR_2] == 2U);
+}
+
+static void test_unlimited_run(void)
+{
+  LineTrack_Status st;
+  reset_env();
+  assert(LineTrack_Start(600));
+  run_ms(10000U, 0x18U);
+  LineTrack_GetStatus(&st);
+  assert(st.state == LINE_TRACK_RUNNING);
+  assert(g_stop_all_calls == 0U);
 }
 
 static void test_glitch_filter_and_no_redundant_calls(void)
 {
   LineTrack_Status st;
   reset_env();
-  assert(LineTrack_Start(600, 5000U));
+  assert(LineTrack_Start(600));
   run_ms(10U, 0x18U);
   LineTrack_GetStatus(&st);
   assert(st.error_01mm == 0);
@@ -92,7 +124,6 @@ static void test_glitch_filter_and_no_redundant_calls(void)
   uint32_t calls_l = g_set_speed_calls[MOTOR_1];
   uint32_t calls_r = g_set_speed_calls[MOTOR_2];
 
-  /* 1 ms 单拍毛刺 0x80 应被 3 拍多数表决滤除，目标不变且不重复调用 Motor_SetSpeed。 */
   step_1ms(0x80U);
   run_ms(4U, 0x18U);
   LineTrack_GetStatus(&st);
@@ -108,20 +139,24 @@ static void test_right_and_left_slew_limits(void)
 {
   LineTrack_Status st;
   reset_env();
-  assert(LineTrack_Start(600, 5000U));
+  assert(LineTrack_Start(600));
 
   int16_t prev_dv = 0;
   for (uint32_t k = 0U; k < 20U; k++)
   {
     run_ms(5U, 0x80U);
     LineTrack_GetStatus(&st);
-    assert(st.error_01mm == 350);
-    assert(st.dv_mmps - prev_dv <= LINE_TRACK_DV_STEP_MMPS);
-    assert(st.dv_mmps >= prev_dv);
-    int32_t lim = st.base_mmps - LINE_TRACK_WHEEL_MIN_MMPS;
-    if (lim > LINE_TRACK_DV_MAX_MMPS)
+    assert(st.error_01mm > 0);
+    if (k > 0U)
     {
-      lim = LINE_TRACK_DV_MAX_MMPS;
+      assert(st.error_01mm == 350);
+    }
+    assert(st.dv_mmps - prev_dv <= CHASSIS_DV_STEP_MMPS);
+    assert(st.dv_mmps >= prev_dv);
+    int32_t lim = st.base_mmps - CHASSIS_WHEEL_MIN_MMPS;
+    if (lim > CHASSIS_DV_MAX_MMPS)
+    {
+      lim = CHASSIS_DV_MAX_MMPS;
     }
     assert(st.dv_mmps <= lim);
     prev_dv = st.dv_mmps;
@@ -129,9 +164,8 @@ static void test_right_and_left_slew_limits(void)
   assert(st.dv_mmps > 0);
   assert(g_motor_target[MOTOR_1] > g_motor_target[MOTOR_2]);
 
-  /* 持续 bit0（0x01）：方向相反，右轮更快。 */
   reset_env();
-  assert(LineTrack_Start(600, 5000U));
+  assert(LineTrack_Start(600));
   run_ms(80U, 0x01U);
   LineTrack_GetStatus(&st);
   assert(st.error_01mm == -350);
@@ -143,12 +177,11 @@ static void test_center_and_split_cluster(void)
 {
   LineTrack_Status st;
   reset_env();
-  assert(LineTrack_Start(600, 5000U));
+  assert(LineTrack_Start(600));
   run_ms(10U, 0x18U);
   LineTrack_GetStatus(&st);
   assert(st.error_01mm == 0);
 
-  /* 同时出现中心 0x18 和边缘干扰 0x80，应选靠近上次位置 0 的 0x18 段。 */
   run_ms(10U, 0x18U | 0x80U);
   LineTrack_GetStatus(&st);
   assert(st.error_01mm == 0);
@@ -158,18 +191,16 @@ static void test_lost_hold_and_timeout(void)
 {
   LineTrack_Status st;
   reset_env();
-  assert(LineTrack_Start(600, 5000U));
+  assert(LineTrack_Start(600));
   run_ms(15U, 0x80U);
   LineTrack_GetStatus(&st);
   assert(st.error_01mm == 350);
 
-  /* 偏右后全白：先锁存 +450 继续纠偏。 */
   run_ms(50U, 0x00U);
   LineTrack_GetStatus(&st);
   assert(st.state == LINE_TRACK_RUNNING);
   assert(st.error_01mm == LINE_TRACK_LOST_HOLD_01MM);
 
-  /* 累计丢线满 300 ms 应停机并置状态 LOST。 */
   run_ms(260U, 0x00U);
   LineTrack_GetStatus(&st);
   assert(st.state == LINE_TRACK_LOST);
@@ -180,7 +211,7 @@ static void test_wide_timeout(void)
 {
   LineTrack_Status st;
   reset_env();
-  assert(LineTrack_Start(600, 5000U));
+  assert(LineTrack_Start(600));
   run_ms(50U, 0xFFU);
   LineTrack_GetStatus(&st);
   assert(st.state == LINE_TRACK_RUNNING);
@@ -191,30 +222,16 @@ static void test_wide_timeout(void)
   assert(g_stop_all_calls == 1U);
 }
 
-static void test_run_timeout_done(void)
-{
-  LineTrack_Status st;
-  reset_env();
-  assert(LineTrack_Start(600, 100U));
-  run_ms(95U, 0x18U);
-  LineTrack_GetStatus(&st);
-  assert(st.state == LINE_TRACK_RUNNING);
-
-  run_ms(5U, 0x18U);
-  LineTrack_GetStatus(&st);
-  assert(st.state == LINE_TRACK_DONE);
-  assert(g_stop_all_calls == 1U);
-}
-
 int main(void)
 {
-  test_start_and_bounds();
+  test_idle_refresh();
+  test_start_restart_and_bounds();
+  test_unlimited_run();
   test_glitch_filter_and_no_redundant_calls();
   test_right_and_left_slew_limits();
   test_center_and_split_cluster();
   test_lost_hold_and_timeout();
   test_wide_timeout();
-  test_run_timeout_done();
   printf("line_track host tests passed\n");
   return 0;
 }

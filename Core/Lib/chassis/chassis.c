@@ -1,0 +1,71 @@
+#include "chassis.h"
+#include "chassis_config.h"
+#include "motor.h"
+
+static int32_t g_cmd[MOTOR_COUNT];
+static int32_t g_dv;
+
+static int32_t clamp_i32(int32_t value, int32_t lo, int32_t hi)
+{
+  if (value < lo)
+  {
+    return lo;
+  }
+  if (value > hi)
+  {
+    return hi;
+  }
+  return value;
+}
+
+void Chassis_Reset(void)
+{
+  g_cmd[MOTOR_1] = 0;
+  g_cmd[MOTOR_2] = 0;
+  g_dv = 0;
+}
+
+int32_t Chassis_Base(int32_t cruise_mmps, int32_t slow_mmps)
+{
+  int32_t base_min = cruise_mmps < CHASSIS_BASE_MIN_MMPS ? cruise_mmps : CHASSIS_BASE_MIN_MMPS;
+  int32_t base = cruise_mmps - slow_mmps;
+  return base < base_min ? base_min : base;
+}
+
+bool Chassis_Drive(int32_t base_mmps, int32_t dv_mmps)
+{
+  int32_t lim = clamp_i32(base_mmps - CHASSIS_WHEEL_MIN_MMPS, 0, CHASSIS_DV_MAX_MMPS);
+  int32_t dv = clamp_i32(dv_mmps, -lim, lim);
+  dv = clamp_i32(dv, g_dv - CHASSIS_DV_STEP_MMPS, g_dv + CHASSIS_DV_STEP_MMPS);
+  dv = clamp_i32(dv, -lim, lim);
+  g_dv = dv;
+
+  int32_t targets[MOTOR_COUNT];
+  targets[MOTOR_1] = ((base_mmps + dv) * CHASSIS_MILLI_PER_MMPS_X100) / 100;
+  targets[MOTOR_2] = ((base_mmps - dv) * CHASSIS_MILLI_PER_MMPS_X100) / 100;
+
+  for (uint8_t i = 0U; i < MOTOR_COUNT; i++)
+  {
+    if (targets[i] != g_cmd[i])
+    {
+      if (Motor_SetSpeed((Motor_Id)i, targets[i]) != MOTOR_OK)
+      {
+        Chassis_Stop();
+        return false;
+      }
+      g_cmd[i] = targets[i];
+    }
+  }
+  return true;
+}
+
+int32_t Chassis_Dv(void)
+{
+  return g_dv;
+}
+
+void Chassis_Stop(void)
+{
+  Motor_StopAll();
+  Chassis_Reset();
+}

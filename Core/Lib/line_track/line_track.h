@@ -12,7 +12,6 @@ typedef enum
 {
   LINE_TRACK_IDLE = 0,
   LINE_TRACK_RUNNING,
-  LINE_TRACK_DONE,
   LINE_TRACK_LOST,
   LINE_TRACK_WIDE,
   LINE_TRACK_FAULT
@@ -27,8 +26,8 @@ typedef struct
   uint8_t state;       /* LineTrack_State */
 } LineTrack_Status;
 
-/* 前台启动纯灰度循迹；巡航速度与限时超界返回 false。 */
-bool LineTrack_Start(int32_t cruise_mmps, uint32_t run_ms);
+/* 前台启动纯灰度循迹（无限时，需手动停机或触发保护停机）；任意状态可重入。 */
+bool LineTrack_Start(int32_t cruise_mmps);
 
 /* 仅释放外环控制权，不主动修改电机输出。 */
 void LineTrack_Stop(void);
@@ -36,13 +35,13 @@ void LineTrack_Stop(void);
 /* 在线设置外环 PD 增益：kp_milli 范围 0..50000，kd_ms 范围 0..2000。 */
 bool LineTrack_SetGains(int32_t kp_milli, int32_t kd_ms);
 
-/* SysTick 1 ms 节拍调用：采样灰度、3 拍多数表决并累计连续段中心。 */
+/* SysTick 1 ms 节拍调用：始终采样表决刷新位图与位置，运行态累计均值。 */
 void LineTrack_Tick1ms(void);
 
 /* 主循环前台调用：每 5 ms 更新一次 PD 差速并下发左右轮目标速度。 */
 void LineTrack_Task(void);
 
-/* 读取最新状态快照。 */
+/* 读取最新状态快照（空闲态也可用于 scope 3 实时观测位图与误差）。 */
 void LineTrack_GetStatus(LineTrack_Status *out);
 
 #ifdef __cplusplus
