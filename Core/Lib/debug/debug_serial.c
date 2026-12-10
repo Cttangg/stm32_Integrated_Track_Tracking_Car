@@ -9,7 +9,9 @@
 #include "uart.h"
 #include "key.h"
 #include "grayscale.h"
+#include "chassis_config.h"
 #include "line_track.h"
+#include "heading_hold.h"
 #include "icm45686.h"
 #include "indicator.h"
 #include <string.h>
@@ -21,7 +23,7 @@ static char g_tx[128], g_command[48];
 static uint16_t g_length, g_sent;
 static uint8_t g_command_length, g_discard;
 static uint32_t g_last_send;
-static uint8_t g_scope; /* 0：原遥测；1/2：对应电机的 5 ms 响应测试；3：循迹外环 5 ms 遥测。 */
+static uint8_t g_scope; /* 0：原遥测；1/2：电机5 ms响应；3/4：循迹/航向10 ms遥测。 */
 #ifdef MOTOR_SPIN_TEST
 static uint16_t g_spin_read_index;
 static uint32_t g_spin_last_frame_ms;
@@ -120,11 +122,35 @@ static void command(void)
     count++;
   }
 
+  if (count <= 1U && strcmp(cmd, "go") == 0)
+  {
+    HeadingHold_Stop();
+    (void)LineTrack_Start(count == 1U ? values[0] : CHASSIS_CRUISE_MMPS);
+    return;
+  }
+  if (count <= 2U && strcmp(cmd, "head") == 0)
+  {
+    LineTrack_Stop();
+    (void)HeadingHold_Start(count >= 1U ? values[0] : CHASSIS_CRUISE_MMPS,
+                            count == 2U ? values[1] : 0);
+    return;
+  }
+  if (count == 2U && strcmp(cmd, "tpd") == 0)
+  {
+    (void)LineTrack_SetGains(values[0], values[1]);
+    return;
+  }
+  if (count == 2U && strcmp(cmd, "hpd") == 0)
+  {
+    (void)HeadingHold_SetGains(values[0], values[1]);
+    return;
+  }
   if (count == 0U)
   {
     if (strcmp(cmd, "stop") == 0)
     {
       LineTrack_Stop();
+      HeadingHold_Stop();
       Motor_StopAll();
     }
 #ifdef MOTOR_SPIN_TEST
@@ -160,7 +186,7 @@ static void command(void)
   if (count == 1U)
   {
     int32_t value = values[0];
-    if (strcmp(cmd, "scope") == 0 && value >= 0 && value <= 3)
+    if (strcmp(cmd, "scope") == 0 && value >= 0 && value <= 4)
     {
       g_scope = (uint8_t)value;
       g_last_send = HAL_GetTick();
@@ -172,19 +198,6 @@ static void command(void)
     }
     return;
   }
-  if (count == 2U && strcmp(cmd, "track") == 0)
-  {
-    if (values[1] >= 1)
-    {
-      (void)LineTrack_Start(values[0], (uint32_t)values[1]);
-    }
-    return;
-  }
-  if (count == 2U && strcmp(cmd, "tpd") == 0)
-  {
-    (void)LineTrack_SetGains(values[0], values[1]);
-    return;
-  }
   if (count < 2U || values[0] < 1 || values[0] > MOTOR_COUNT)
   {
     return;
@@ -194,6 +207,7 @@ static void command(void)
       values[1] >= -1000 && values[1] <= 1000)
   {
     LineTrack_Stop();
+    HeadingHold_Stop();
     Motor_Result result = Motor_SetOutput(id, (int16_t)values[1]);
 #ifdef MOTOR_SPIN_TEST
     if (result != MOTOR_OK) { g_spin_error = result; g_spin_reply = 4U; }
@@ -204,6 +218,7 @@ static void command(void)
   else if (count == 2U && strcmp(cmd, "speed") == 0)
   {
     LineTrack_Stop();
+    HeadingHold_Stop();
     Motor_Result result = Motor_SetSpeed(id, values[1]);
 #ifdef MOTOR_SPIN_TEST
     if (result != MOTOR_OK) { g_spin_error = result; g_spin_reply = 4U; }
@@ -323,6 +338,19 @@ static void speed_field(int32_t milli)
   append((char)('0' + magnitude % 10U));
   append(',');
 }
+static void heading_telemetry(void)
+{
+  HeadingHold_Status status;
+  HeadingHold_GetStatus(&status);
+  append('f'); append('w'); append(':');
+  field((int32_t)HAL_GetTick());
+  field(status.error_01deg);
+  field(status.rate_01dps);
+  field(status.dv_mmps);
+  field(status.base_mmps);
+  number(status.state);
+  append('\n');
+}
 static void line_telemetry(void)
 {
   LineTrack_Status status;
@@ -430,10 +458,12 @@ void DebugSerial_Task(void)
         while (*suffix) { append(*suffix++); }
       }
     }
-    if (!g_length && (uint32_t)(HAL_GetTick() - g_last_send) >= (g_scope ? 5U : 50U))
+    uint32_t period = g_scope == 0U ? 50U : (g_scope <= 2U ? 5U : 10U);
+    if (!g_length && (uint32_t)(HAL_GetTick() - g_last_send) >= period)
     {
       g_last_send = HAL_GetTick();
-      if (g_scope == 3U) { line_telemetry(); }
+      if (g_scope == 4U) { heading_telemetry(); }
+      else if (g_scope == 3U) { line_telemetry(); }
       else if (g_scope) { response_telemetry(); }
       else { telemetry(); }
     }
