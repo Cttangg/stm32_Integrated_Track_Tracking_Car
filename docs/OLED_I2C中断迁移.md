@@ -1,12 +1,12 @@
 # OLED / I2C1 中断驱动迁移
 
-更新日期：2026-12-02。
+迁移日期：2026-12-02；当前状态复核：2026-12-09（c24cab7）。
 
 ## 生成配置检查
 
-已核对 CubeMX 重新生成结果：I2C1 为 400 kHz、7 位寻址、占空比 2；PB6=SCL、PB7=SDA，均为复用开漏。`I2C1_EV_IRQn`、`I2C1_ER_IRQn` 优先级均为 1/0，处理函数分别调用 `HAL_I2C_EV_IRQHandler(&hi2c1)`、`HAL_I2C_ER_IRQHandler(&hi2c1)`。CubeMX 将 `.ioc` 速率字段规范化为 `I2C_Fast`，生成的 C 配置正确。
+已核对 CubeMX 重新生成结果：I2C1 为 400 kHz、7 位寻址、占空比 2；PB6=SCL、PB7=SDA，均为复用开漏。`I2C1_EV_IRQn`、`I2C1_ER_IRQn` 优先级均为 2/0，处理函数分别调用 `HAL_I2C_EV_IRQHandler(&hi2c1)`、`HAL_I2C_ER_IRQHandler(&hi2c1)`。CubeMX 将 `.ioc` 速率字段规范化为 `I2C_Fast`，生成的 C 配置正确。
 
-USART1 DMA、中断及 `UART_Task()`、IMU 初始化与 5 ms SysTick 采样接入均保留。串口优先级 0 可抢占 I2C；I2C 优先级 1 可抢占优先级 15 的 IMU/SysTick。实际中断耗时和互相影响仍需板上检查。
+USART1 DMA、中断及 `UART_Task()`、IMU 初始化与 5 ms SysTick 采样接入均保留。TIM1优先级0，串口优先级1，I2C优先级2；电机控制和串口可抢占I2C，I2C可抢占优先级15的IMU/SysTick。实际中断耗时和互相影响仍需板上检查。
 
 ## TI 与 STM32 的异同
 
@@ -59,16 +59,17 @@ I2C1 当前由 OLED 模块独占，不能同时由其他代码发起 HAL I2C 事
 
 ## 使用示例
 
-当前主程序只初始化并清屏，没有定期显示应用界面。增加内容时由主循环在空闲状态提交：
+当前主程序在异步初始化完成后提交一次四行8×16提示页，用户已确认显示正常；没有周期性应用界面刷新。增加内容时由主循环在空闲状态提交一次，或由内容变化触发，避免每次空闲都重复刷新：
 
 ```c
 OLED_Task();  /* 已在主循环接入，不必重复添加 */
 
-if (OLED_IsReady() && !OLED_IsBusy())
+static bool submitted;
+if (!submitted && OLED_IsReady() && !OLED_IsBusy())
 {
   OLED_Result result = OLED_ShowFourLines("STM32F103", "OLED ready", "IMU: 200Hz", "");
   /* 接受后等待 IsBusy 清零；实际应用按内容变化或刷新周期提交。 */
-  (void)result;
+  submitted = (result == OLED_OK);
 }
 ```
 
@@ -78,13 +79,15 @@ if (OLED_IsReady() && !OLED_IsBusy())
 
 Debug、Release 构建均已通过，无编译警告；`powershell -File tests/oled/run_tests.ps1` 的真实显示状态机及端口层 HAL 模拟测试通过。构建命令为 `cmake --preset Debug`、`cmake --build --preset Debug`，Release 使用同名预设。
 
-| 当前整机配置 | Flash | RAM |
+以下表格保留迁移时的历史占用，不作为当前固件空间报告；当前基线见README。
+
+| 迁移时整机配置（历史） | Flash | RAM |
 |---|---:|---:|
 | Debug（-O0） | 36112 B / 64 KB | 4672 B / 20 KB |
 | Release（-Os） | 20400 B / 64 KB | 4680 B / 20 KB |
 
-数据为链接结果，不含运行时栈峰值。当前主程序只调用初始化/清屏流程，未调用的公开辅助接口可能被链接器剔除；后续界面接入应重新核对占用。
+数据为链接结果，不含运行时栈峰值。历史构建只调用初始化/清屏流程；当前四行页也已接入，公开辅助接口仍可能被链接器裁剪。后续界面变化应重新核对占用。
 
 测试覆盖异步帧、地址左移、页地址、清屏、字库边界、输入文本和发送帧所有权、BUSY 拒绝、ISR/关中断上下文拒绝、NACK 停止、回调缺失超时、重新初始化及毫秒回绕。模拟测试不验证 HAL 本身的寄存器时序或实际屏幕型号。
 
-尚未烧录或板上验证。上板时需确认地址/控制器、字符方向与行位置、EV/ER 回调、实际满屏传输时间，以及 I2C 中断对 IMU 5 ms 采样耗时的影响。
+用户已确认四行提示页板上显示正常，支持当前地址与显示配置的基本功能判断，但未据此确定屏幕芯片的精确型号。刷新耗时、断线恢复和中断负载仍属专项验证。临时BUSY采用有限重试，重试期间保留页位置；超过20 ms或出现NACK/IO错误时结束任务，必要时由前台显式重新初始化。
