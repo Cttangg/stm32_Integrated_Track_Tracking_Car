@@ -23,6 +23,7 @@
 /* USER CODE BEGIN Includes */
 #include "uart.h"
 #include "icm45686.h"
+#include "imu_attitude.h"
 #include "oled.h"
 #include "key.h"
 #include "motor.h"
@@ -152,6 +153,7 @@ int main(void)
   }
   /* IMU 缺失或初始化失败时保留调试串口，可用 GetStatus 查询原因。 */
   (void)Icm45686_Init();
+  ImuAttitude_Init();
   (void)OLED_Init();
   DebugSerial_Init();
 
@@ -164,6 +166,7 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    ImuAttitude_Task();
     DebugSerial_Task();
     UART_Task();
     OLED_Task();

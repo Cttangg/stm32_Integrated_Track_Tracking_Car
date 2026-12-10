@@ -5,7 +5,7 @@
 extern "C" {
 #endif
 typedef enum { MOTOR_1 = 0, MOTOR_2, MOTOR_COUNT } Motor_Id;
-typedef enum { MOTOR_OK = 0, MOTOR_ERR_PARAM = -1, MOTOR_ERR_NOT_READY = -2, MOTOR_ERR_HARDWARE = -3 } Motor_Result;
+typedef enum { MOTOR_OK = 0, MOTOR_ERR_PARAM = -1, MOTOR_ERR_NOT_READY = -2, MOTOR_ERR_HARDWARE = -3, MOTOR_ERR_BUSY = -4 } Motor_Result;
 typedef struct
 {
   int64_t total_counts;        /* 原始有符号正交计数，里程不经过滤波。 */

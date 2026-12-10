@@ -1,6 +1,7 @@
 #include "motor.h"
 #include "motor_port.h"
 #include "motor_config.h"
+#include "motor_spin_test.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
@@ -41,6 +42,23 @@ static volatile bool g_ready;
 static uint8_t g_window_index;
 static uint8_t g_control_ticks;
 static uint8_t g_display_ticks;
+
+#ifdef MOTOR_SPIN_TEST
+#ifdef MOTOR_TUNING_TRACE
+#error "SpinTest must not enable the SWD tuning trace"
+#endif
+static volatile struct
+{
+  MotorSpin_Info info;
+  int32_t speed[MOTOR_SPIN_POINTS][2];
+  int16_t pwm[MOTOR_SPIN_POINTS][2];
+  uint16_t time[MOTOR_SPIN_POINTS];
+  uint32_t capture_start_ms;
+  uint16_t age, stable, wrong, imbalance, hold;
+} g_spin;
+static void spin_before_control(void);
+static void spin_after_control(void);
+#endif
 
 #ifdef MOTOR_TUNING_TRACE
 /* 仅调参构建启用：停机后经SWD读出，正式构建不占代码或RAM。 */
@@ -181,6 +199,21 @@ static void set_output(uint8_t id, int16_t value)
   }
 }
 
+static void stop_locked(uint8_t id)
+{
+  g_speed[id].enabled = false;
+  g_speed[id].target = 0;
+  g_speed[id].integral_milli = 0;
+  g_speed[id].feedforward_milli = 0;
+  g_speed[id].pwm_target = 0;
+  set_output(id, 0);
+}
+
+static void stop_all_locked(void)
+{
+  for (uint8_t i = 0U; i < MOTOR_COUNT; i++) { stop_locked(i); }
+}
+
 Motor_Result Motor_SetOutput(Motor_Id id, int16_t value)
 {
   uint32_t saved;
@@ -194,6 +227,12 @@ Motor_Result Motor_SetOutput(Motor_Id id, int16_t value)
     return MOTOR_ERR_NOT_READY;
   }
 
+#ifdef MOTOR_SPIN_TEST
+  /* 测试版只允许测试状态机成对驱动，单轮停止也必须停止两轮。 */
+  if (value != 0) { return MOTOR_ERR_PARAM; }
+  Motor_StopAll();
+  return MOTOR_OK;
+#endif
   saved = __get_PRIMASK();
   __disable_irq();
   g_speed[id].enabled = false;
@@ -226,8 +265,18 @@ Motor_Result Motor_Stop(Motor_Id id)
 
 void Motor_StopAll(void)
 {
-  (void)Motor_Stop(MOTOR_1);
-  (void)Motor_Stop(MOTOR_2);
+  uint32_t saved = __get_PRIMASK();
+  __disable_irq();
+#ifdef MOTOR_SPIN_TEST
+  if (g_spin.info.state >= MOTOR_SPIN_WAIT_STOP && g_spin.info.state <= MOTOR_SPIN_CAPTURE)
+  {
+    g_spin.info.reason = MOTOR_SPIN_ABORTED;
+    g_spin.info.state = MOTOR_SPIN_COAST;
+    g_spin.age = g_spin.stable = 0U;
+  }
+#endif
+  if (g_ready) { stop_all_locked(); }
+  __set_PRIMASK(saved);
 }
 
 int16_t Motor_GetOutput(Motor_Id id)
@@ -434,11 +483,17 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
   if (++g_control_ticks == MOTOR_CONTROL_DIVIDER)
   {
     g_control_ticks = 0U;
+#ifdef MOTOR_SPIN_TEST
+    spin_before_control();
+#endif
     drive_tick();
     for (uint8_t i = 0U; i < MOTOR_COUNT; i++)
     {
       speed_control(i);
     }
+#ifdef MOTOR_SPIN_TEST
+    spin_after_control();
+#endif
 #ifdef MOTOR_TUNING_TRACE
     if (g_motor_trace.target != 0 && g_motor_trace.count < 256U)
     {
@@ -453,10 +508,23 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
   }
 }
 
+static void set_speed_locked(uint8_t id, int32_t target_milli)
+{
+  Motor_SpeedState *s = &g_speed[id];
+  if (!s->enabled || ((target_milli > 0) != (s->target > 0)))
+  {
+    set_output(id, 0);
+    s->integral_milli = 0;
+    s->pwm_target = 0;
+  }
+  s->target = target_milli;
+  s->feedforward_milli = speed_feedforward(id, target_milli);
+  s->enabled = true;
+}
+
 Motor_Result Motor_SetSpeed(Motor_Id id, int32_t target_milli)
 {
   uint32_t saved;
-  Motor_SpeedState *s;
 
   if (!valid(id) || target_milli < -MOTOR_SPEED_TARGET_MAX_MILLI ||
       target_milli > MOTOR_SPEED_TARGET_MAX_MILLI)
@@ -471,29 +539,272 @@ Motor_Result Motor_SetSpeed(Motor_Id id, int32_t target_milli)
   {
     return Motor_Stop(id);
   }
+#ifdef MOTOR_SPIN_TEST
+  return MOTOR_ERR_PARAM;
+#endif
 
   saved = __get_PRIMASK();
   __disable_irq();
-  s = &g_speed[id];
-  if (!s->enabled || ((target_milli > 0) != (s->target > 0)))
-  {
-    set_output((uint8_t)id, 0);
-    s->integral_milli = 0;
-    s->pwm_target = 0;
-  }
-  s->target = target_milli;
-  s->feedforward_milli = speed_feedforward((uint8_t)id, target_milli);
-  s->enabled = true;
+  set_speed_locked((uint8_t)id, target_milli);
 #ifdef MOTOR_TUNING_TRACE
   g_motor_trace.count = 0U;
   g_motor_trace.motor = (uint32_t)id;
   g_motor_trace.target = target_milli;
-  g_motor_trace.initial_speed = s->speed_milli;
+  g_motor_trace.initial_speed = g_speed[id].speed_milli;
   g_motor_trace.trigger_ms = HAL_GetTick();
 #endif
   __set_PRIMASK(saved);
   return MOTOR_OK;
 }
+
+#ifdef MOTOR_SPIN_TEST
+#include "motor_spin_test_config.h"
+
+static int32_t spin_abs(int32_t value) { return value < 0 ? -value : value; }
+
+static int32_t spin_target(uint8_t id, int32_t value)
+{
+  if (g_spin.info.mode == 0U) { return id == MOTOR_1 ? value : -value; }
+  return g_spin.info.mode == id + 1U ? value : 0;
+}
+
+static bool spin_selected(uint8_t id)
+{
+  return g_spin.info.mode == 0U || g_spin.info.mode == id + 1U;
+}
+
+static void spin_pair(int32_t value)
+{
+  /* 同一控制中断内发布两个目标，然后才计算两轮PI。 */
+  if (value == 0) { stop_all_locked(); return; }
+  for (uint8_t id = 0U; id < MOTOR_COUNT; id++)
+  {
+    int32_t target = spin_target(id, value);
+    if (target == 0) { stop_locked(id); }
+    else { set_speed_locked(id, target); }
+  }
+}
+
+static void spin_capture(void)
+{
+  spin_pair(g_spin.info.to);
+  g_spin.capture_start_ms = HAL_GetTick();
+  g_spin.age = g_spin.stable = g_spin.wrong = g_spin.imbalance = 0U;
+  g_spin.info.state = MOTOR_SPIN_CAPTURE;
+}
+
+static void spin_finish(uint8_t reason)
+{
+  stop_all_locked();
+  g_spin.info.reason = reason;
+  g_spin.age = g_spin.stable = 0U;
+  g_spin.info.state = MOTOR_SPIN_COAST;
+}
+
+static bool spin_guard(int32_t target)
+{
+  bool wrong = false;
+  for (uint8_t id = 0U; id < MOTOR_COUNT; id++)
+  {
+    int32_t reference = spin_target(id, target);
+    wrong |= (g_speed[id].speed_milli < -SPIN_WRONG_SPEED_MILLI && reference > 0) ||
+        (g_speed[id].speed_milli > SPIN_WRONG_SPEED_MILLI && reference < 0);
+  }
+  int32_t tolerance = spin_abs(target) / 5;
+  if (tolerance < SPIN_IMBALANCE_MIN_MILLI) { tolerance = SPIN_IMBALANCE_MIN_MILLI; }
+  g_spin.wrong = wrong ? (uint16_t)(g_spin.wrong + 1U) : 0U;
+  g_spin.imbalance = g_spin.info.mode == 0U &&
+      spin_abs(g_speed[0].speed_milli + g_speed[1].speed_milli) > tolerance ?
+      (uint16_t)(g_spin.imbalance + 1U) : 0U;
+  if (g_spin.wrong >= SPIN_WRONG_TIMEOUT_MS)
+  {
+    spin_finish(MOTOR_SPIN_WRONG_DIRECTION);
+    return false;
+  }
+  if (g_spin.imbalance >= SPIN_IMBALANCE_TIMEOUT_MS)
+  {
+    spin_finish(MOTOR_SPIN_IMBALANCE);
+    return false;
+  }
+  return true;
+}
+
+static void spin_before_control(void)
+{
+  bool stopped = true;
+  for (uint8_t id = 0U; id < MOTOR_COUNT; id++)
+  {
+    if (spin_selected(id) && spin_abs(g_speed[id].speed_milli) > SPIN_STOP_SPEED_MILLI) { stopped = false; }
+  }
+  switch (g_spin.info.state)
+  {
+    case MOTOR_SPIN_WAIT_STOP:
+      g_spin.age++;
+      g_spin.stable = stopped ? (uint16_t)(g_spin.stable + 1U) : 0U;
+      if (g_spin.stable >= SPIN_STOP_STABLE_MS)
+      {
+        if (g_spin.info.from == 0) { spin_capture(); }
+        else
+        {
+          spin_pair(g_spin.info.from);
+          g_spin.age = g_spin.stable = 0U;
+          g_spin.info.state = MOTOR_SPIN_BASELINE;
+        }
+      }
+      else if (g_spin.age >= SPIN_STOP_TIMEOUT_MS) { spin_finish(MOTOR_SPIN_STOP_TIMEOUT); }
+      break;
+    case MOTOR_SPIN_BASELINE:
+    {
+      int32_t band = spin_abs(g_spin.info.from) / 20;
+      if (band < SPIN_STOP_SPEED_MILLI) { band = SPIN_STOP_SPEED_MILLI; }
+      if (!spin_guard(g_spin.info.from)) { break; }
+      g_spin.age++;
+      bool stable = true;
+      for (uint8_t id = 0U; id < MOTOR_COUNT; id++)
+      {
+        /* 只判定基线，记录与PI反馈仍为原有2 ms速度，不额外滤波。 */
+        int32_t average = g_speed[id].display_counts * 1000 /
+            (int32_t)(4U * MOTOR_DISPLAY_WINDOW_TICKS);
+        if (spin_selected(id) && spin_abs(average - spin_target(id, g_spin.info.from)) > band)
+        {
+          stable = false;
+        }
+      }
+      g_spin.stable = stable ? (uint16_t)(g_spin.stable + 1U) : 0U;
+      if (g_spin.stable >= SPIN_BASE_STABLE_MS) { spin_capture(); }
+      else if (g_spin.age >= SPIN_BASE_TIMEOUT_MS) { spin_finish(MOTOR_SPIN_BASE_TIMEOUT); }
+      break;
+    }
+    case MOTOR_SPIN_CAPTURE:
+      if (g_spin.age >= g_spin.hold) { spin_finish(MOTOR_SPIN_COMPLETE); }
+      else { (void)spin_guard(g_spin.info.to); }
+      break;
+    case MOTOR_SPIN_COAST:
+      g_spin.age++;
+      g_spin.stable = stopped ? (uint16_t)(g_spin.stable + 1U) : 0U;
+      if (g_spin.stable >= SPIN_STOP_STABLE_MS) { g_spin.info.state = MOTOR_SPIN_READY; }
+      else if (g_spin.age >= SPIN_STOP_TIMEOUT_MS)
+      {
+        if (g_spin.info.reason == MOTOR_SPIN_COMPLETE) { g_spin.info.reason = MOTOR_SPIN_COAST_TIMEOUT; }
+        g_spin.info.state = MOTOR_SPIN_READY;
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+static void spin_after_control(void)
+{
+  if (g_spin.info.state == MOTOR_SPIN_CAPTURE)
+  {
+    uint16_t index = g_spin.info.count;
+    if (index < MOTOR_SPIN_POINTS)
+    {
+      for (uint8_t id = 0U; id < MOTOR_COUNT; id++)
+      {
+        g_spin.speed[index][id] = g_speed[id].speed_milli;
+        g_spin.pwm[index][id] = g_motor[id].applied;
+      }
+      g_spin.time[index] = (uint16_t)(HAL_GetTick() - g_spin.capture_start_ms);
+      g_spin.info.count = index + 1U;
+    }
+    g_spin.age++;
+  }
+}
+
+static Motor_Result spin_start(uint8_t mode, int32_t from, int32_t to, uint32_t hold_ms)
+{
+  int32_t limit = mode == 0U ? MOTOR_SPIN_MAX_SPEED_MILLI : MOTOR_SPIN_SINGLE_MAX_SPEED_MILLI;
+  if (from < -limit || from > limit || to < -limit || to > limit || from == to ||
+      (from != 0 && to != 0 && ((from > 0) != (to > 0))) || hold_ms < MOTOR_SPIN_POINTS || hold_ms > 5000U)
+  {
+    return MOTOR_ERR_PARAM;
+  }
+  if (!g_ready) { return MOTOR_ERR_NOT_READY; }
+  uint32_t saved = __get_PRIMASK();
+  __disable_irq();
+  if (g_spin.info.state != MOTOR_SPIN_IDLE)
+  {
+    __set_PRIMASK(saved);
+    return MOTOR_ERR_BUSY;
+  }
+  stop_all_locked();
+  g_spin.info.sequence++;
+  if (g_spin.info.sequence == 0U) { g_spin.info.sequence = 1U; }
+  g_spin.info.from = from;
+  g_spin.info.to = to;
+  g_spin.info.mode = mode;
+  g_spin.info.count = 0U;
+  g_spin.info.reason = MOTOR_SPIN_COMPLETE;
+  for (uint8_t id = 0U; id < MOTOR_COUNT; id++)
+  {
+    g_spin.info.kp[id] = g_speed[id].kp;
+    g_spin.info.ki[id] = g_speed[id].ki;
+  }
+  g_spin.hold = (uint16_t)hold_ms;
+  g_spin.age = g_spin.stable = g_spin.wrong = g_spin.imbalance = 0U;
+  g_spin.info.state = MOTOR_SPIN_WAIT_STOP;
+  __set_PRIMASK(saved);
+  return MOTOR_OK;
+}
+
+Motor_Result MotorSpin_Start(int32_t from, int32_t to, uint32_t hold_ms)
+{
+  return spin_start(0U, from, to, hold_ms);
+}
+
+Motor_Result MotorSpin_StartWheel(Motor_Id id, int32_t from, int32_t to, uint32_t hold_ms)
+{
+  if (!valid(id)) { return MOTOR_ERR_PARAM; }
+  return spin_start((uint8_t)id + 1U, from, to, hold_ms);
+}
+
+void MotorSpin_GetInfo(MotorSpin_Info *out)
+{
+  if (out == NULL) { return; }
+  uint32_t saved = __get_PRIMASK();
+  __disable_irq();
+  *out = g_spin.info;
+  __set_PRIMASK(saved);
+}
+
+Motor_Result MotorSpin_BeginRead(void)
+{
+  uint32_t saved = __get_PRIMASK();
+  __disable_irq();
+  if (g_spin.info.state != MOTOR_SPIN_READY && g_spin.info.state != MOTOR_SPIN_READING &&
+      !(g_spin.info.state == MOTOR_SPIN_IDLE && g_spin.info.sequence != 0U))
+  {
+    __set_PRIMASK(saved);
+    return MOTOR_ERR_NOT_READY;
+  }
+  g_spin.info.state = MOTOR_SPIN_READING;
+  __set_PRIMASK(saved);
+  return MOTOR_OK;
+}
+
+Motor_Result MotorSpin_Read(uint16_t index, MotorSpin_Point *out)
+{
+  if (out == NULL || index >= g_spin.info.count) { return MOTOR_ERR_PARAM; }
+  if (g_spin.info.state != MOTOR_SPIN_READING) { return MOTOR_ERR_NOT_READY; }
+  for (uint8_t id = 0U; id < MOTOR_COUNT; id++)
+  {
+    out->speed[id] = g_spin.speed[index][id];
+    out->pwm[id] = g_spin.pwm[index][id];
+  }
+  out->elapsed_ms = g_spin.time[index];
+  return MOTOR_OK;
+}
+
+void MotorSpin_Release(void)
+{
+  uint32_t saved = __get_PRIMASK();
+  __disable_irq();
+  if (g_spin.info.state == MOTOR_SPIN_READING) { g_spin.info.state = MOTOR_SPIN_IDLE; }
+  __set_PRIMASK(saved);
+}
+#endif
 
 Motor_Result Motor_SetSpeedGains(Motor_Id id, int32_t kp_milli, int32_t ki_milli)
 {
@@ -511,6 +822,13 @@ Motor_Result Motor_SetSpeedGains(Motor_Id id, int32_t kp_milli, int32_t ki_milli
 
   saved = __get_PRIMASK();
   __disable_irq();
+#ifdef MOTOR_SPIN_TEST
+  if (g_spin.info.state != MOTOR_SPIN_IDLE)
+  {
+    __set_PRIMASK(saved);
+    return MOTOR_ERR_BUSY;
+  }
+#endif
   g_speed[id].kp = kp_milli;
   g_speed[id].ki = ki_milli;
   /* 调参时匹配当前实际输出，减小比例增益变化造成的PWM跳变。

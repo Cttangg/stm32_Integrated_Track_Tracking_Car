@@ -18,6 +18,14 @@
             }
         },
         {
+            "name": "SpinTest",
+            "inherits": "Debug",
+            "cacheVariables": {
+                "MOTOR_SPIN_TEST": "ON",
+                "CMAKE_C_FLAGS": ""
+            }
+        },
+        {
             "name": "Release",
             "inherits": "default",
             "cacheVariables": {
@@ -29,6 +37,10 @@
         {
             "name": "Debug",
             "configurePreset": "Debug"
+        },
+        {
+            "name": "SpinTest",
+            "configurePreset": "SpinTest"
         },
         {
             "name": "Release",

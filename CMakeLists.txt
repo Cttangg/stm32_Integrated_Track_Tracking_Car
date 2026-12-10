@@ -34,6 +34,15 @@ enable_language(C ASM)
 # Create an executable object type
 add_executable(${CMAKE_PROJECT_NAME})
 
+option(MOTOR_SPIN_TEST "双轮反向串口采集测试版" OFF)
+if(MOTOR_SPIN_TEST)
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE MOTOR_SPIN_TEST=1)
+    add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
+        COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${CMAKE_PROJECT_NAME}>
+            $<TARGET_FILE_DIR:${CMAKE_PROJECT_NAME}>/${CMAKE_PROJECT_NAME}.bin
+        VERBATIM)
+endif()
+
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)
 
@@ -51,6 +60,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Lib/grayscale/grayscale.c
     Core/Lib/grayscale/grayscale_port.c
     Core/Lib/imu/icm45686.c
+    Core/Lib/imu/imu_attitude.c
     Core/Lib/imu/icm45686_port.c
     Core/Lib/debug/debug_serial.c
     Core/Lib/motor/motor.c
@@ -91,6 +101,7 @@ list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)
 # Add linked libraries
 target_link_libraries(${CMAKE_PROJECT_NAME}
     stm32cubemx
+    m
 
     # Add user defined libraries
 )

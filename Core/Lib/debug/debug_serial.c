@@ -2,6 +2,10 @@
 #include "main.h"
 #include "motor.h"
 #include "motor_config.h"
+#include "motor_spin_test.h"
+#ifdef MOTOR_SPIN_TEST
+#include "motor_spin_test_config.h"
+#endif
 #include "uart.h"
 #include "key.h"
 #include "grayscale.h"
@@ -17,6 +21,12 @@ static uint16_t g_length, g_sent;
 static uint8_t g_command_length, g_discard;
 static uint32_t g_last_send;
 static uint8_t g_scope; /* 0：原遥测；1/2：对应电机的 5 ms 响应测试。 */
+#ifdef MOTOR_SPIN_TEST
+static uint16_t g_spin_read_index;
+static uint32_t g_spin_last_frame_ms;
+static uint8_t g_spin_read_phase, g_spin_reply;
+static int32_t g_spin_error;
+#endif
 static void append(char c) { g_tx[g_length++] = c; }
 static void number(int32_t value)
 {
@@ -115,8 +125,36 @@ static void command(void)
     {
       Motor_StopAll();
     }
+#ifdef MOTOR_SPIN_TEST
+    else if (strcmp(cmd, "spin_status") == 0) { g_spin_reply = 3U; }
+    else if (strcmp(cmd, "spin_dump") == 0)
+    {
+      g_spin_error = MotorSpin_BeginRead();
+      if (g_spin_error == MOTOR_OK)
+      {
+        g_spin_read_index = 0U;
+        g_spin_read_phase = 1U;
+      }
+      else { g_spin_reply = 4U; }
+    }
+#endif
     return;
   }
+#ifdef MOTOR_SPIN_TEST
+  if (count == 3U && strcmp(cmd, "spin_step") == 0)
+  {
+    g_spin_error = MotorSpin_Start(values[0], values[1], (uint32_t)values[2]);
+    g_spin_reply = g_spin_error == MOTOR_OK ? 3U : 4U;
+    return;
+  }
+  if (count == 3U && (strcmp(cmd, "wheel1_step") == 0 || strcmp(cmd, "wheel2_step") == 0))
+  {
+    Motor_Id selected = cmd[5] == '1' ? MOTOR_1 : MOTOR_2;
+    g_spin_error = MotorSpin_StartWheel(selected, values[0], values[1], (uint32_t)values[2]);
+    g_spin_reply = g_spin_error == MOTOR_OK ? 3U : 4U;
+    return;
+  }
+#endif
   if (count == 1U)
   {
     int32_t value = values[0];
@@ -140,15 +178,30 @@ static void command(void)
   if (count == 2U && strcmp(cmd, "motor") == 0 &&
       values[1] >= -1000 && values[1] <= 1000)
   {
-    (void)Motor_SetOutput(id, (int16_t)values[1]);
+    Motor_Result result = Motor_SetOutput(id, (int16_t)values[1]);
+#ifdef MOTOR_SPIN_TEST
+    if (result != MOTOR_OK) { g_spin_error = result; g_spin_reply = 4U; }
+#else
+    (void)result;
+#endif
   }
   else if (count == 2U && strcmp(cmd, "speed") == 0)
   {
-    (void)Motor_SetSpeed(id, values[1]);
+    Motor_Result result = Motor_SetSpeed(id, values[1]);
+#ifdef MOTOR_SPIN_TEST
+    if (result != MOTOR_OK) { g_spin_error = result; g_spin_reply = 4U; }
+#else
+    (void)result;
+#endif
   }
   else if (count == 3U && strcmp(cmd, "pi") == 0)
   {
-    (void)Motor_SetSpeedGains(id, values[1], values[2]);
+    Motor_Result result = Motor_SetSpeedGains(id, values[1], values[2]);
+#ifdef MOTOR_SPIN_TEST
+    if (result != MOTOR_OK) { g_spin_error = result; g_spin_reply = 4U; }
+#else
+    (void)result;
+#endif
   }
 }
 void DebugSerial_Init(void)
@@ -156,7 +209,91 @@ void DebugSerial_Init(void)
   g_length = g_sent = 0U;
   g_command_length = g_discard = g_scope = 0U;
   g_last_send = HAL_GetTick();
+#ifdef MOTOR_SPIN_TEST
+  g_spin_read_index = 0U;
+  g_spin_read_phase = g_spin_reply = 0U;
+#endif
 }
+#ifdef MOTOR_SPIN_TEST
+/* 固定10通道；0双轮元数据、5/6单轮元数据、1采样、2结束、3状态、4拒绝。 */
+static void spin_frame(const int32_t values[10])
+{
+  append('f'); append('w'); append(':');
+  for (uint8_t i = 0U; i < 10U; i++)
+  {
+    number(values[i]);
+    append(i == 9U ? '\n' : ',');
+  }
+}
+
+/* true表示本轮由测试协议占用输出；采样期间不发送普通遥测。 */
+static bool spin_telemetry(void)
+{
+  MotorSpin_Info info;
+  MotorSpin_GetInfo(&info);
+  if (g_spin_reply)
+  {
+    int32_t values[10] = {g_spin_reply, info.sequence,
+        g_spin_reply == 4U ? g_spin_error : info.state, info.count, info.reason};
+    if (g_spin_reply == 3U)
+    {
+      Motor_SpeedSample left = {0}, right = {0};
+      (void)Motor_GetSpeedSample(MOTOR_1, &left);
+      (void)Motor_GetSpeedSample(MOTOR_2, &right);
+      values[5] = (int32_t)HAL_GetTick();
+      values[6] = left.speed_milli;
+      values[7] = right.speed_milli;
+      values[8] = Motor_GetOutput(MOTOR_1);
+      values[9] = Motor_GetOutput(MOTOR_2);
+    }
+    g_spin_reply = 0U;
+    spin_frame(values);
+    return true;
+  }
+  if (info.state == MOTOR_SPIN_READY && g_spin_read_phase == 0U)
+  {
+    if (MotorSpin_BeginRead() != MOTOR_OK) { return true; }
+    g_spin_read_phase = 1U;
+    g_spin_read_index = 0U;
+  }
+  if (g_spin_read_phase == 1U)
+  {
+    int32_t values[10] = {info.mode == 0U ? 0 : 4 + info.mode, info.sequence, MOTOR_SPIN_POINTS, 1,
+        info.from, info.to, info.kp[0], info.ki[0], info.kp[1], info.ki[1]};
+    spin_frame(values);
+    g_spin_read_phase = 2U;
+    g_spin_last_frame_ms = HAL_GetTick() - SPIN_REPLAY_PERIOD_MS;
+  }
+  else if (g_spin_read_phase == 2U && g_spin_read_index < info.count)
+  {
+    /* 限速回放，留出蓝牙吞吐余量，不影响原始1 ms采样。 */
+    if ((uint32_t)(HAL_GetTick() - g_spin_last_frame_ms) < SPIN_REPLAY_PERIOD_MS) { return true; }
+    g_spin_last_frame_ms = HAL_GetTick();
+    MotorSpin_Point point;
+    if (MotorSpin_Read(g_spin_read_index, &point) != MOTOR_OK) { return true; }
+    int32_t left = info.mode == 2U ? 0 : info.to;
+    int32_t right = info.mode == 0U ? -info.to : info.mode == 2U ? info.to : 0;
+    int32_t values[10] = {1, info.sequence, g_spin_read_index, point.elapsed_ms,
+        left, right, point.speed[0], point.speed[1], point.pwm[0], point.pwm[1]};
+    spin_frame(values);
+    g_spin_read_index++;
+  }
+  else if (g_spin_read_phase == 2U)
+  {
+    int32_t values[10] = {2, info.sequence, info.count, info.reason};
+    spin_frame(values);
+    g_spin_read_phase = 3U;
+  }
+  else if (g_spin_read_phase == 3U)
+  {
+    /* 仅在上一帧已全部进入UART队列后释放采样缓冲。 */
+    MotorSpin_Release();
+    g_spin_read_phase = 0U;
+  }
+  else { return info.state != MOTOR_SPIN_IDLE; }
+  return true;
+}
+#endif
 /* 定点速度：0.001 原始脉冲/0.5 ms，不引入浮点 printf。 */
 static void speed_field(int32_t milli)
 {
@@ -243,6 +380,11 @@ void DebugSerial_Task(void)
   {
     Key_Event event;
     g_sent = g_length = 0U;
+#ifdef MOTOR_SPIN_TEST
+    bool spin_active = spin_telemetry();
+    if (!spin_active)
+    {
+#endif
     if (Key_ReadEvent(&event))
     {
       if (event.type == KEY_EVENT_PRESSED)
@@ -260,6 +402,9 @@ void DebugSerial_Task(void)
       if (g_scope) { response_telemetry(); }
       else { telemetry(); }
     }
+#ifdef MOTOR_SPIN_TEST
+    }
+#endif
   }
   if (g_sent < g_length)
   {
