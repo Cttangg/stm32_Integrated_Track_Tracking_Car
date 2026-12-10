@@ -18,7 +18,7 @@
 | `Core/Lib/debug/` | 已接入 | **串口调试与遥测**：支持 `stop`、`motor`、`speed`、`pi`、`scope`、`led`、`buzzer` 指令；20 Hz 综合遥测或 200 Hz 单电机 5 ms 示波模式（VOFA+ `FireWater` 格式） |
 | `Core/Lib/uart.c/.h` | 已接入 | **USART1 调试串口**：RX DMA 循环接收 + 块拷贝入环，TX 512 B 环形连续段零拷贝 DMA 直发，主循环 `UART_Task()` 统一推进 |
 | `Core/Lib/can_bus/` | 已实现 | **通用 CAN1 驱动**：500 kbps，标准数据帧收发软队列、14 组掩码过滤器、3 邮箱超时中止与孤儿槽位防死锁回收（当前不初始化；以后需依次完成硬件初始化、软件Init/过滤器配置、Start及前台Task接入） |
-| `Core/Lib/imu/` | 已接入 | **ICM45686 六轴 IMU**：SPI2 寄存器级高速读写，SysTick 每 5 ms（200 Hz）采样并完成整型物理量换算（mg / mdps / m℃），主循环通过 `Icm45686_GetLatest()` 短临界区读取快照 |
+| `Core/Lib/imu/` | 已接入 | **ICM45686 六轴 IMU 与姿态解算**：SPI2 寄存器级高速读写，SysTick 每 5 ms（200 Hz，带 1 ms 差拍补读）采样；`imu_attitude` 静置 2 s 锁定排母铅垂轴与零偏，航向采用三轴点乘铅垂轴 + 编码器联锁静止死区 + 二阶梯形积分，彻底隔绝转圈向心加速度 |
 | `Core/Lib/oled/` | 已接入 | **0.96 寸 OLED 显示**：I2C1 400 kHz 中断异步分页状态机，带 BUSY 自动有限重试，仅占 129 B 页帧与 64 B 文本缓冲，主循环运行 `OLED_Task()` |
 | `Core/Lib/key/` | 已接入 | **四路按键输入**：KEY1～KEY3 双边沿 EXTI 唤醒 + KEY4 轮询，SysTick 1 ms 倒计时消抖（空闲零关中断快速路径）与事件队列 |
 | `Core/Lib/grayscale/` | 已接入 | **八路灰度传感器**：基于 Cortex-M3 `RBIT` 单周期硬件位反转指令无分支提取 8 路探头位图，支持通道极性翻转掩码与全黑/全白内联判别 |

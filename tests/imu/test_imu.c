@@ -99,17 +99,30 @@ int main(void)
   ticks(5);
   assert(Icm45686_GetLatest(&sample) == ICM45686_OK && sample.sequence == 2U);
 
+  /* 流式采集中第 5 拍 DRDY=0、第 6 拍 DRDY=1 时，应在第 6 拍立即补读成功并在新相位 +5 ms 正常采集。 */
+  regs[INT1_STATUS0] = 0U;
+  ticks(5);
+  assert(Icm45686_GetLatest(&sample) == ICM45686_OK && sample.sequence == 2U);
+  sample_data(8192, 0);
+  ticks(1);
+  assert(Icm45686_GetLatest(&sample) == ICM45686_OK && sample.sequence == 3U);
+  assert(sample.timestamp_ms == now);
+  ticks(4);
+  assert(Icm45686_GetLatest(&sample) == ICM45686_OK && sample.sequence == 3U);
+  ticks(1);
+  assert(Icm45686_GetLatest(&sample) == ICM45686_OK && sample.sequence == 4U);
+
   /* 无新样本时保持序号；50 ms 后旧样本不可当成实时数据。 */
   regs[INT1_STATUS0] = 0U;
   ticks(51);
   assert(Icm45686_GetLatest(&sample) == ICM45686_ERROR_STALE);
   Icm45686_GetStatus(&status);
-  assert(status.sample_count == 2U);
+  assert(status.sample_count == 4U);
   sample_data(-32768, 0);
   ticks(5);
   assert(Icm45686_GetLatest(&sample) == ICM45686_NO_DATA);
   Icm45686_GetStatus(&status);
-  assert(status.sample_count == 2U);
+  assert(status.sample_count == 4U);
 
   /* 毫秒计数回绕不影响新鲜度判断。 */
   now = UINT32_MAX - 8U;

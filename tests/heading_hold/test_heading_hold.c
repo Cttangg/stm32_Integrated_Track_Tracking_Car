@@ -166,6 +166,26 @@ static void test_attitude_fault(void)
   assert(g_stop_all_calls == 1U);
 }
 
+static void test_phase_lock_retry(void)
+{
+  HeadingHold_Status st;
+  reset_env();
+  g_att.yaw_deg = 0.0f;
+  assert(HeadingHold_Start(600, 10));
+
+  /* 第 5 ms 时 IMU 尚未刷新（timestamp 未变），第 6 ms 才刷新，应立刻补检并更新差速。 */
+  g_tick += HEADING_PERIOD_MS;
+  HeadingHold_Task();
+  HeadingHold_GetStatus(&st);
+  assert(st.dv_mmps == 0);
+
+  g_tick += 1U;
+  g_att.timestamp_ms = g_tick;
+  HeadingHold_Task();
+  HeadingHold_GetStatus(&st);
+  assert(st.dv_mmps < 0);
+}
+
 int main(void)
 {
   test_uncalibrated_and_bounds();
@@ -173,6 +193,7 @@ int main(void)
   test_wrap_around_180();
   test_rate_damping();
   test_attitude_fault();
+  test_phase_lock_retry();
   printf("heading_hold host tests passed\n");
   return 0;
 }

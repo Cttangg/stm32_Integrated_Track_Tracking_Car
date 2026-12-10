@@ -14,20 +14,22 @@ static volatile uint8_t g_state = LINE_TRACK_IDLE;
 /* 1 ms 采样中断侧状态。 */
 static uint8_t g_h1;
 static uint8_t g_h2;
-static uint8_t g_bitmap;
-static int32_t g_last_pos;
+static uint8_t g_prev_bits = 0xFFU;
+static uint8_t g_seg_kind;
+static volatile uint8_t g_bitmap;
+static volatile int16_t g_last_pos;
 static int32_t g_sum;
-static uint16_t g_valid;
-static uint16_t g_wide;
+static uint8_t g_valid;
+static uint8_t g_wide;
 
 /* 5 ms 前台控制侧状态。 */
 static int32_t g_kp = LINE_TRACK_KP_MILLI;
 static int32_t g_kd = LINE_TRACK_KD_MS;
-static int32_t g_cruise;
+static int16_t g_cruise;
 static uint32_t g_last_ms;
-static int32_t g_err;
+static int16_t g_err;
 static int32_t g_d_q4;
-static int32_t g_base;
+static int16_t g_base;
 static uint16_t g_lost_ms;
 static uint16_t g_wide_ms;
 
@@ -47,20 +49,13 @@ bool LineTrack_Start(int32_t cruise_mmps)
     return false;
   }
 
-  /* 保留表决历史与 g_last_pos，实现零预热平滑重入。 */
-  saved = __get_PRIMASK();
-  __disable_irq();
-  g_sum = 0;
-  g_valid = 0U;
-  g_wide = 0U;
+  /* 先暂停运行态并初始化前台状态与底盘，成功后再开中断累计，消除半初始化窗口。 */
+  g_state = LINE_TRACK_IDLE;
   init_pos = g_last_pos;
-  g_state = LINE_TRACK_RUNNING;
-  __set_PRIMASK(saved);
-
-  g_cruise = cruise_mmps;
-  g_err = init_pos;
+  g_cruise = (int16_t)cruise_mmps;
+  g_err = (int16_t)init_pos;
   g_d_q4 = 0;
-  g_base = cruise_mmps;
+  g_base = (int16_t)cruise_mmps;
   g_lost_ms = 0U;
   g_wide_ms = 0U;
   g_last_ms = HAL_GetTick();
@@ -71,6 +66,15 @@ bool LineTrack_Start(int32_t cruise_mmps)
     g_state = LINE_TRACK_FAULT;
     return false;
   }
+
+  /* 保留表决历史与 g_last_pos，实现零预热平滑重入。 */
+  saved = __get_PRIMASK();
+  __disable_irq();
+  g_sum = 0;
+  g_valid = 0U;
+  g_wide = 0U;
+  g_state = LINE_TRACK_RUNNING;
+  __set_PRIMASK(saved);
   return true;
 }
 
@@ -98,40 +102,54 @@ void LineTrack_Tick1ms(void)
 {
   uint8_t raw = Grayscale_Read();
   /* 3 拍多数表决：任意两拍同为 1 才置位，滤除单拍反光毛刺。 */
-  uint8_t bits = (uint8_t)((raw & g_h1) | (raw & g_h2) | (g_h1 & g_h2));
+  uint8_t bits = (uint8_t)((raw & (g_h1 | g_h2)) | (g_h1 & g_h2));
   g_h2 = g_h1;
   g_h1 = raw;
-  g_bitmap = bits;
 
-  uint8_t wide = 0U;
-  uint8_t found = 0U;
-  int32_t best = 0;
-  int32_t best_dist = 0;
-
-  while (bits != 0U)
+  if (bits != g_prev_bits)
   {
-    uint32_t a = (uint32_t)__builtin_ctz((unsigned int)bits);
-    uint32_t run = (uint32_t)__builtin_ctz(~((unsigned int)bits >> a));
-    bits &= (uint8_t)~(((1U << run) - 1U) << a);
-    if (run >= LINE_TRACK_WIDE_COUNT)
-    {
-      wide = 1U;
-      continue;
-    }
-    int32_t pos = (int32_t)(2U * a + run - 1U) * (LINE_TRACK_PITCH_01MM / 2) -
-                  7 * (LINE_TRACK_PITCH_01MM / 2);
-    int32_t dist = pos >= g_last_pos ? pos - g_last_pos : g_last_pos - pos;
-    if (!found || dist < best_dist)
-    {
-      best = pos;
-      best_dist = dist;
-      found = 1U;
-    }
-  }
+    g_prev_bits = bits;
+    g_bitmap = bits;
+    uint8_t wide = 0U;
+    uint8_t found = 0U;
+    int32_t best = 0;
+    int32_t best_dist = 0;
+    int32_t ref = g_last_pos;
 
-  if (wide == 0U && found != 0U)
-  {
-    g_last_pos = best;
+    while (bits != 0U)
+    {
+      uint32_t a = (uint32_t)__builtin_ctz((unsigned int)bits);
+      uint32_t run = (uint32_t)__builtin_ctz(~((unsigned int)bits >> a));
+      bits &= (uint8_t)~(((1U << run) - 1U) << a);
+      if (run >= LINE_TRACK_WIDE_COUNT)
+      {
+        wide = 1U;
+        continue;
+      }
+      int32_t pos = (int32_t)(2U * a + run - 1U) * (LINE_TRACK_PITCH_01MM / 2) -
+                    7 * (LINE_TRACK_PITCH_01MM / 2);
+      int32_t dist = pos >= ref ? pos - ref : ref - pos;
+      if (!found || dist < best_dist)
+      {
+        best = pos;
+        best_dist = dist;
+        found = 1U;
+      }
+    }
+
+    if (wide != 0U)
+    {
+      g_seg_kind = 2U;
+    }
+    else if (found != 0U)
+    {
+      g_last_pos = (int16_t)best;
+      g_seg_kind = 1U;
+    }
+    else
+    {
+      g_seg_kind = 0U;
+    }
   }
 
   if (g_state != LINE_TRACK_RUNNING)
@@ -139,13 +157,13 @@ void LineTrack_Tick1ms(void)
     return;
   }
 
-  if (wide != 0U)
+  if (g_seg_kind == 2U)
   {
     g_wide++;
   }
-  else if (found != 0U)
+  else if (g_seg_kind == 1U)
   {
-    g_sum += best;
+    g_sum += g_last_pos;
     g_valid++;
   }
 }
@@ -171,8 +189,8 @@ void LineTrack_Task(void)
   uint32_t saved = __get_PRIMASK();
   __disable_irq();
   int32_t sum = g_sum;
-  uint16_t valid = g_valid;
-  uint16_t wide = g_wide;
+  uint8_t valid = g_valid;
+  uint8_t wide = g_wide;
   g_sum = 0;
   g_valid = 0U;
   g_wide = 0U;
@@ -216,14 +234,14 @@ void LineTrack_Task(void)
     e = sum / (int32_t)valid;
     d = e - g_err;
   }
-  g_err = e;
+  g_err = (int16_t)e;
 
   /* 一阶低通滤波微分项（Q4 定点，α = 5/8），避免 8 路阶梯跳变放大尖峰。 */
   g_d_q4 += ((d * 16) - g_d_q4) * 3 / 8;
   int32_t dv = (g_kp * e) / 10000 + (g_kd * g_d_q4) / 800;
 
   int32_t abs_e = e < 0 ? -e : e;
-  g_base = Chassis_Base(g_cruise, (LINE_TRACK_SLOW_PER_MM * abs_e) / 10);
+  g_base = (int16_t)Chassis_Base(g_cruise, (LINE_TRACK_SLOW_PER_MM * abs_e) / 10);
   if (!Chassis_Drive(g_base, dv))
   {
     g_state = LINE_TRACK_FAULT;

@@ -14,6 +14,7 @@ static Icm45686_Sample g_sample;
 static Icm45686_Status g_status;
 static volatile uint8_t g_enabled;
 static uint8_t g_divider;
+static uint8_t g_retry;
 static uint8_t g_sample_valid;
 
 static Icm45686_Result init_failed(int result)
@@ -48,6 +49,7 @@ Icm45686_Result Icm45686_Init(void)
   memset(&g_sample, 0, sizeof(g_sample));
   g_sample_valid = 0U;
   g_divider = 0U;
+  g_retry = 0U;
 
   IMU_CHECK(Icm45686Port_Init());
   g_device.transport.read_reg = Icm45686Port_ReadReg;
@@ -92,7 +94,7 @@ Icm45686_Result Icm45686_Init(void)
   return ICM45686_OK;
 }
 
-static void capture(void)
+static bool capture(void)
 {
   int1_status0_t ready;
   inv_imu_sensor_data_t raw;
@@ -101,7 +103,7 @@ static void capture(void)
   if (rc == 0 && !ready.int1_status_drdy)
   {
     g_status.last_result = ICM45686_NO_DATA;
-    return;
+    return false;
   }
   if (rc == 0)
   {
@@ -113,7 +115,7 @@ static void capture(void)
     g_sample_valid = 0U;
     g_status.read_errors++;
     g_status.last_result = ICM45686_ERROR_IO;
-    return;
+    return true;
   }
 
   if (raw.accel_data[0] == INT16_MIN || raw.accel_data[1] == INT16_MIN ||
@@ -122,7 +124,7 @@ static void capture(void)
   {
     g_sample_valid = 0U;
     g_status.last_result = ICM45686_NO_DATA;
-    return;
+    return true;
   }
 
   for (uint32_t i = 0U; i < 3U; i++)
@@ -142,6 +144,7 @@ static void capture(void)
   g_sample.sequence = ++g_status.sample_count;
   g_status.last_result = ICM45686_OK;
   g_sample_valid = 1U;
+  return true;
 }
 
 void Icm45686_Tick1ms(void)
@@ -152,15 +155,27 @@ void Icm45686_Tick1ms(void)
   {
     return;
   }
-  g_divider = 0U;
 
   start = DWT->CYCCNT;
-  capture();
+  bool done = capture();
   elapsed = DWT->CYCCNT - start;
   g_status.last_capture_cycles = elapsed;
   if (elapsed > g_status.max_capture_cycles)
   {
     g_status.max_capture_cycles = elapsed;
+  }
+
+  if (!done && g_sample_valid != 0U && g_retry == 0U)
+  {
+    /* 已在连续采样中首次遇到器件内部 200 Hz 时钟慢半拍：1 ms 后补读一次。 */
+    g_retry = 1U;
+    g_divider = ICM45686_SAMPLE_PERIOD_MS - 1U;
+  }
+  else
+  {
+    /* 若 1 ms 补读仍无数据，回退到原 5 ms 网格（置 1，4 拍后到第 10 ms）。 */
+    g_divider = (!done && g_retry != 0U) ? 1U : 0U;
+    g_retry = 0U;
   }
 }
 

@@ -31,6 +31,15 @@ static uint8_t g_spin_read_phase, g_spin_reply;
 static int32_t g_spin_error;
 #endif
 static void append(char c) { g_tx[g_length++] = c; }
+static void fw_prefix(void) { append('f'); append('w'); append(':'); }
+static void binary_field(uint8_t bits)
+{
+  for (int bit = 7; bit >= 0; bit--)
+  {
+    append((char)('0' + ((bits >> bit) & 1U)));
+  }
+  append(',');
+}
 static void number(int32_t value)
 {
   char digits[10];
@@ -124,15 +133,19 @@ static void command(void)
 
   if (count <= 1U && strcmp(cmd, "go") == 0)
   {
-    HeadingHold_Stop();
-    (void)LineTrack_Start(count == 1U ? values[0] : CHASSIS_CRUISE_MMPS);
+    if (LineTrack_Start(count == 1U ? values[0] : CHASSIS_CRUISE_MMPS))
+    {
+      HeadingHold_Stop();
+    }
     return;
   }
   if (count <= 2U && strcmp(cmd, "head") == 0)
   {
-    LineTrack_Stop();
-    (void)HeadingHold_Start(count >= 1U ? values[0] : CHASSIS_CRUISE_MMPS,
-                            count == 2U ? values[1] : 0);
+    if (HeadingHold_Start(count >= 1U ? values[0] : CHASSIS_CRUISE_MMPS,
+                          count == 2U ? values[1] : 0))
+    {
+      LineTrack_Stop();
+    }
     return;
   }
   if (count == 2U && strcmp(cmd, "tpd") == 0)
@@ -217,9 +230,12 @@ static void command(void)
   }
   else if (count == 2U && strcmp(cmd, "speed") == 0)
   {
-    LineTrack_Stop();
-    HeadingHold_Stop();
     Motor_Result result = Motor_SetSpeed(id, values[1]);
+    if (result == MOTOR_OK)
+    {
+      LineTrack_Stop();
+      HeadingHold_Stop();
+    }
 #ifdef MOTOR_SPIN_TEST
     if (result != MOTOR_OK) { g_spin_error = result; g_spin_reply = 4U; }
 #else
@@ -250,7 +266,7 @@ void DebugSerial_Init(void)
 /* 固定10通道；0双轮元数据、5/6单轮元数据、1采样、2结束、3状态、4拒绝。 */
 static void spin_frame(const int32_t values[10])
 {
-  append('f'); append('w'); append(':');
+  fw_prefix();
   for (uint8_t i = 0U; i < 10U; i++)
   {
     number(values[i]);
@@ -342,7 +358,7 @@ static void heading_telemetry(void)
 {
   HeadingHold_Status status;
   HeadingHold_GetStatus(&status);
-  append('f'); append('w'); append(':');
+  fw_prefix();
   field((int32_t)HAL_GetTick());
   field(status.error_01deg);
   field(status.rate_01dps);
@@ -355,16 +371,12 @@ static void line_telemetry(void)
 {
   LineTrack_Status status;
   LineTrack_GetStatus(&status);
-  append('f'); append('w'); append(':');
+  fw_prefix();
   field((int32_t)HAL_GetTick());
   field(status.error_01mm);
   field(status.dv_mmps);
   field(status.base_mmps);
-  for (int bit = 7; bit >= 0; bit--)
-  {
-    append((char)('0' + ((status.bitmap >> bit) & 1U)));
-  }
-  append(',');
+  binary_field(status.bitmap);
   number(status.state);
   append('\n');
 }
@@ -373,9 +385,9 @@ static void response_telemetry(void)
   Motor_Id id = (Motor_Id)(g_scope - 1U);
   Motor_SpeedSample sample = {0};
   (void)Motor_GetSpeedSample(id, &sample);
-  append('f'); append('w'); append(':');
+  fw_prefix();
   /* 无额外采样数组：时间戳、2 ms 均速、速度目标、有符号实际 PWM。 */
-  number((int32_t)HAL_GetTick()); append(',');
+  field((int32_t)HAL_GetTick());
   speed_field(sample.speed_milli);
   speed_field(sample.target_milli);
   number(Motor_GetOutput(id)); append('\n');
@@ -383,8 +395,7 @@ static void response_telemetry(void)
 static void telemetry(void)
 {
   Icm45686_Sample sample;
-  uint8_t gray;
-  append('f'); append('w'); append(':');
+  fw_prefix();
   for (uint8_t i = 0U; i < 2U; i++)
   {
     Motor_SpeedSample sample_speed = {0};
@@ -395,10 +406,8 @@ static void telemetry(void)
     field(output < 0 ? -output : output);
     field(sample_speed.pwm_target < 0 ? -sample_speed.pwm_target : sample_speed.pwm_target);
   }
-  gray = Grayscale_Read();
   /* 二进制文本按 bit7 到 bit0 输出；仍是一个 FireWater 数值通道。 */
-  for (int bit = 7; bit >= 0; bit--) { append((char)('0' + ((gray >> bit) & 1U))); }
-  append(',');
+  binary_field(Grayscale_Read());
   if (Icm45686_GetLatest(&sample) == ICM45686_OK)
   {
     for (uint8_t i = 0U; i < 3U; i++) { field(sample.accel_raw[i]); }
