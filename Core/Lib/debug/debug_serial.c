@@ -9,6 +9,7 @@
 #include "uart.h"
 #include "key.h"
 #include "grayscale.h"
+#include "line_track.h"
 #include "icm45686.h"
 #include "indicator.h"
 #include <string.h>
@@ -20,7 +21,7 @@ static char g_tx[128], g_command[48];
 static uint16_t g_length, g_sent;
 static uint8_t g_command_length, g_discard;
 static uint32_t g_last_send;
-static uint8_t g_scope; /* 0：原遥测；1/2：对应电机的 5 ms 响应测试。 */
+static uint8_t g_scope; /* 0：原遥测；1/2：对应电机的 5 ms 响应测试；3：循迹外环 5 ms 遥测。 */
 #ifdef MOTOR_SPIN_TEST
 static uint16_t g_spin_read_index;
 static uint32_t g_spin_last_frame_ms;
@@ -123,6 +124,7 @@ static void command(void)
   {
     if (strcmp(cmd, "stop") == 0)
     {
+      LineTrack_Stop();
       Motor_StopAll();
     }
 #ifdef MOTOR_SPIN_TEST
@@ -158,7 +160,7 @@ static void command(void)
   if (count == 1U)
   {
     int32_t value = values[0];
-    if (strcmp(cmd, "scope") == 0 && value >= 0 && value <= 2)
+    if (strcmp(cmd, "scope") == 0 && value >= 0 && value <= 3)
     {
       g_scope = (uint8_t)value;
       g_last_send = HAL_GetTick();
@@ -170,6 +172,19 @@ static void command(void)
     }
     return;
   }
+  if (count == 2U && strcmp(cmd, "track") == 0)
+  {
+    if (values[1] >= 1)
+    {
+      (void)LineTrack_Start(values[0], (uint32_t)values[1]);
+    }
+    return;
+  }
+  if (count == 2U && strcmp(cmd, "tpd") == 0)
+  {
+    (void)LineTrack_SetGains(values[0], values[1]);
+    return;
+  }
   if (count < 2U || values[0] < 1 || values[0] > MOTOR_COUNT)
   {
     return;
@@ -178,6 +193,7 @@ static void command(void)
   if (count == 2U && strcmp(cmd, "motor") == 0 &&
       values[1] >= -1000 && values[1] <= 1000)
   {
+    LineTrack_Stop();
     Motor_Result result = Motor_SetOutput(id, (int16_t)values[1]);
 #ifdef MOTOR_SPIN_TEST
     if (result != MOTOR_OK) { g_spin_error = result; g_spin_reply = 4U; }
@@ -187,6 +203,7 @@ static void command(void)
   }
   else if (count == 2U && strcmp(cmd, "speed") == 0)
   {
+    LineTrack_Stop();
     Motor_Result result = Motor_SetSpeed(id, values[1]);
 #ifdef MOTOR_SPIN_TEST
     if (result != MOTOR_OK) { g_spin_error = result; g_spin_reply = 4U; }
@@ -306,6 +323,23 @@ static void speed_field(int32_t milli)
   append((char)('0' + magnitude % 10U));
   append(',');
 }
+static void line_telemetry(void)
+{
+  LineTrack_Status status;
+  LineTrack_GetStatus(&status);
+  append('f'); append('w'); append(':');
+  field((int32_t)HAL_GetTick());
+  field(status.error_01mm);
+  field(status.dv_mmps);
+  field(status.base_mmps);
+  for (int bit = 7; bit >= 0; bit--)
+  {
+    append((char)('0' + ((status.bitmap >> bit) & 1U)));
+  }
+  append(',');
+  number(status.state);
+  append('\n');
+}
 static void response_telemetry(void)
 {
   Motor_Id id = (Motor_Id)(g_scope - 1U);
@@ -399,7 +433,8 @@ void DebugSerial_Task(void)
     if (!g_length && (uint32_t)(HAL_GetTick() - g_last_send) >= (g_scope ? 5U : 50U))
     {
       g_last_send = HAL_GetTick();
-      if (g_scope) { response_telemetry(); }
+      if (g_scope == 3U) { line_telemetry(); }
+      else if (g_scope) { response_telemetry(); }
       else { telemetry(); }
     }
 #ifdef MOTOR_SPIN_TEST

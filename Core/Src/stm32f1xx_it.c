@@ -25,6 +25,7 @@
 #include "debug_serial.h"
 #include "icm45686.h"
 #include "key.h"
+#include "line_track.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -197,6 +198,7 @@ void SysTick_Handler(void)
   /* USER CODE BEGIN SysTick_IRQn 1 */
   Key_Tick1ms();
   Icm45686_Tick1ms();
+  LineTrack_Tick1ms();
 
   /* USER CODE END SysTick_IRQn 1 */
 }
