@@ -14,5 +14,11 @@
 /* 连续时间反馈系数，需板上验证；独立零偏估计替代反馈积分。 */
 #define IMU_ATTITUDE_KP 1.0f
 #define IMU_ATTITUDE_BIAS_TAU_S 30.0f
+/* 角速度模超阈值时冻结四元数重力修正，隔绝转圈向心加速度。 */
+#define IMU_ATTITUDE_TURN_GATE_DPS 3.0f
+/* 仅双轮静止时启用的偏航角速度微死区，行进间自动关闭。 */
+#define IMU_ATTITUDE_STATIC_DEADBAND_DPS 0.08f
+/* 航向标度因数校准系数（默认 1.0；实车整圈标定后填写 1080/实测值）。 */
+#define IMU_ATTITUDE_YAW_SCALE 1.0f
 
 #endif

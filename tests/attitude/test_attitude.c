@@ -85,13 +85,19 @@ static void test_calibration_and_rotation(void)
   assert(out.heading_continuous);
   for (unsigned i = 0U; i < 200U; ++i) step(0, 0, 1, 0, 0, 90.5f);
   out = latest();
-  near(out.yaw_deg, 90, 0.05f);
+  /* 梯形积分：从 0 跃变到 90 dps 经 200 拍为 199.5*0.45=89.775°，补 1 拍回 0 精确为 90°。 */
+  near(out.yaw_deg, 89.775f, 0.05f);
   near(out.yaw_rate_dps, 90, 0.05f);
+  step(0, 0, 1, 0, 0, 0.5f);
+  out = latest();
+  near(out.yaw_deg, 90, 0.05f);
   for (unsigned i = 0U; i < 20U; ++i) ImuAttitude_Task();
   near(latest().yaw_deg, out.yaw_deg, 0.00001f);
   for (unsigned i = 0U; i < 400U; ++i) step(0, 0, 1, 0, 0, -89.5f);
+  step(0, 0, 1, 0, 0, 0.5f);
   near(latest().yaw_deg, -90, 0.1f);
   for (unsigned i = 0U; i < 400U; ++i) step(0, 0, 1, 0, 0, 90.5f);
+  step(0, 0, 1, 0, 0, 0.5f);
   near(latest().yaw_deg, 90, 0.15f);
 }
 
@@ -189,8 +195,60 @@ static void test_timer_and_sequence_wrap(void)
   assert(latest().missed_samples == 0U);
   assert(latest().heading_continuous);
   for (unsigned i = 0U; i < 200U; ++i) step(0, 0, 1, 0, 0, 90);
+  step(0, 0, 1, 0, 0, 0);
   near(latest().yaw_deg, 90, 0.05f);
   assert(!ImuAttitude_GetLatest(NULL));
+}
+
+static void turn_90_tilted_with_centripetal(float gx, float gy, float gz)
+{
+  for (unsigned i = 1U; i <= 10U; ++i)
+  {
+    float w = 18.0f * (float)i;
+    step(gx, gy + 0.25f, gz, w * gx, w * gy, w * gz);
+  }
+  for (unsigned i = 0U; i < 90U; ++i)
+  {
+    step(gx, gy + 0.25f, gz, 180.0f * gx, 180.0f * gy, 180.0f * gz);
+  }
+  for (unsigned i = 1U; i <= 10U; ++i)
+  {
+    float w = 18.0f * (float)(10U - i);
+    step(gx, gy + 0.25f, gz, w * gx, w * gy, w * gz);
+  }
+}
+
+static void test_tilted_turn_centripetal_isolation(void)
+{
+  /* 模拟排母插歪（Pitch=8°、Roll=-6°）静止校准，随后带 0.25g 向心加速度整圈旋转 360°。 */
+  const float gx = -0.1391731f;
+  const float gy = -0.1035085f;
+  const float gz = 0.9848477f;
+  reset();
+  calibrate(gx, gy, gz, 0.0f);
+  wheels[0].enabled = 1U;
+  turn_90_tilted_with_centripetal(gx, gy, gz);
+  near(latest().yaw_deg, 90.0f, 0.05f);
+  turn_90_tilted_with_centripetal(gx, gy, gz);
+  near(fabsf(latest().yaw_deg), 180.0f, 0.05f);
+  turn_90_tilted_with_centripetal(gx, gy, gz);
+  near(latest().yaw_deg, -90.0f, 0.05f);
+  turn_90_tilted_with_centripetal(gx, gy, gz);
+  near(latest().yaw_deg, 0.0f, 0.05f);
+}
+
+static void test_static_deadband_with_encoder(void)
+{
+  reset();
+  calibrate(0, 0, 1, 0);
+  /* 双轮静止时 0.05 dps 残余微漂应被 0.08 dps 死区锁零。 */
+  for (unsigned i = 0U; i < 200U; ++i) step(0, 0, 1, 0, 0, 0.05f);
+  near(latest().yaw_deg, 0.0f, 0.001f);
+  /* 车轮运动时死区关闭，2 LSB (2/32.768 = 0.061035 dps) 应完整积分。 */
+  wheels[0].enabled = 1U;
+  for (unsigned i = 0U; i < 200U; ++i) step(0, 0, 1, 0, 0, 0.05f);
+  step(0, 0, 1, 0, 0, 0.0f);
+  near(latest().yaw_deg, 2.0f / 32.768f, 0.002f);
 }
 
 int main(void)
@@ -206,6 +264,10 @@ int main(void)
   test_gaps_and_reset();
   puts("时标与序号回绕");
   test_timer_and_sequence_wrap();
+  puts("排母倾角与转圈向心加速度隔离");
+  test_tilted_turn_centripetal_isolation();
+  puts("编码器联锁静止微死区");
+  test_static_deadband_with_encoder();
   puts("姿态解算主机测试通过");
   return 0;
 }
