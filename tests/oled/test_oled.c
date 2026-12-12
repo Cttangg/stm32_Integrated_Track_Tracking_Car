@@ -1,6 +1,7 @@
 /* 模拟 HAL 中断回调，测试真实 OLED 状态机和端口层；不替代板上时序验证。 */
 #include "main.h"
 #include "oled.h"
+#include "oled_config.h"
 #include "oled_port.h"
 #include "oled_font.h"
 #include <assert.h>
@@ -88,6 +89,8 @@ int main(void)
   pump();
   assert(OLED_IsReady() && frame_count == 18U);
   assert(frames[0][0] == 0x00U && frames[0][2] == 0x20U && frames[0][3] == 0x02U);
+  assert(frames[0][5] == (OLED_ROTATE_180 ? 0xC0U : 0xC8U));
+  assert(frames[0][11] == (OLED_ROTATE_180 ? 0xA0U : 0xA1U));
   for (unsigned i = 0; i < 8; i++)
   {
     assert(lengths[1U + i * 2U] == 4U);

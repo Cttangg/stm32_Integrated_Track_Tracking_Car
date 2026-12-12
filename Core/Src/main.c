@@ -31,6 +31,8 @@
 #include "indicator.h"
 #include "line_track.h"
 #include "heading_hold.h"
+#include "ac_test.h"
+#include "display.h"
 
 /* USER CODE END Includes */
 
@@ -88,20 +90,6 @@ static void MX_TIM3_Init(void);
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
-static void OLED_TestPageTask(void)
-{
-  static uint8_t submitted;
-  /* 初始化为异步请求，完成后再提交四行 8×16 大字号提示页。 */
-  if (!submitted && OLED_IsReady() && !OLED_IsBusy())
-  {
-    if (OLED_ShowFourLines("OLED I2C TEST", "STM32F103C8T6",
-                           "128x64  I2C1", "400kHz  0x3C") == OLED_OK)
-    {
-      submitted = 1U;
-    }
-  }
-}
-
 /* USER CODE END 0 */
 
 /**
@@ -157,6 +145,7 @@ int main(void)
   (void)Icm45686_Init();
   ImuAttitude_Init();
   (void)OLED_Init();
+  Display_Init();
   DebugSerial_Init();
 
   /* USER CODE END 2 */
@@ -169,12 +158,13 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     ImuAttitude_Task();
+    AcTest_Task();
     LineTrack_Task();
     HeadingHold_Task();
     DebugSerial_Task();
     UART_Task();
     OLED_Task();
-    OLED_TestPageTask();
+    Display_Task();
   }
   /* USER CODE END 3 */
 }

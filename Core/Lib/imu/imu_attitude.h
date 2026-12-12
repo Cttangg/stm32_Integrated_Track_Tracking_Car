@@ -22,6 +22,8 @@ typedef struct
 /* 所有接口仅从主循环调用；Init也可用于显式重新校准。 */
 void ImuAttitude_Init(void);
 void ImuAttitude_Task(void);
+/* 仅查询零偏校准是否完成，不计算欧拉角；不代表实时数据有效。 */
+bool ImuAttitude_IsCalibrated(void);
 bool ImuAttitude_GetLatest(ImuAttitude_Sample *out);
 
 #endif

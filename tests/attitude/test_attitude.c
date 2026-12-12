@@ -42,6 +42,7 @@ static void reset(void)
   clock_ms = 0U;
   sensor_result = ICM45686_OK;
   ImuAttitude_Init();
+  assert(!ImuAttitude_IsCalibrated());
 }
 
 static void step(float ax, float ay, float az, float gx, float gy, float gz)
@@ -73,6 +74,7 @@ static void calibrate(float ax, float ay, float az, float bias)
     step(ax, ay, az, 0.0f, 0.0f, bias);
   }
   (void)latest();
+  assert(ImuAttitude_IsCalibrated());
 }
 
 static void test_calibration_and_rotation(void)

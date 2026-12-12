@@ -12,8 +12,11 @@
 #include "chassis_config.h"
 #include "line_track.h"
 #include "heading_hold.h"
+#include "ac_test.h"
+#include "ac_test_config.h"
 #include "icm45686.h"
 #include "indicator.h"
+#include "display.h"
 #include <string.h>
 
 /* 编码器采样与 PI 在 motor 模块执行；这里仅处理命令和 20 Hz 遥测。 */
@@ -23,7 +26,7 @@ static char g_tx[128], g_command[48];
 static uint16_t g_length, g_sent;
 static uint8_t g_command_length, g_discard;
 static uint32_t g_last_send;
-static uint8_t g_scope; /* 0：原遥测；1/2：电机5 ms响应；3/4：循迹/航向10 ms遥测。 */
+static uint8_t g_scope; /* 0：综合；1/2：电机5ms；3/4/5：循迹/航向/AC捕线10ms。 */
 #ifdef MOTOR_SPIN_TEST
 static uint16_t g_spin_read_index;
 static uint32_t g_spin_last_frame_ms;
@@ -131,10 +134,17 @@ static void command(void)
     count++;
   }
 
+  if (count <= 2U && strcmp(cmd, "ac") == 0)
+  {
+    (void)AcTest_Start(count >= 1U ? values[0] : AC_TEST_CRUISE_MMPS,
+                       count == 2U ? values[1] : AC_TEST_REL_DEG);
+    return;
+  }
   if (count <= 1U && strcmp(cmd, "go") == 0)
   {
     if (LineTrack_Start(count == 1U ? values[0] : CHASSIS_CRUISE_MMPS))
     {
+      AcTest_Release();
       HeadingHold_Stop();
     }
     return;
@@ -144,6 +154,7 @@ static void command(void)
     if (HeadingHold_Start(count >= 1U ? values[0] : CHASSIS_CRUISE_MMPS,
                           count == 2U ? values[1] : 0))
     {
+      AcTest_Release();
       LineTrack_Stop();
     }
     return;
@@ -162,6 +173,7 @@ static void command(void)
   {
     if (strcmp(cmd, "stop") == 0)
     {
+      AcTest_Release();
       LineTrack_Stop();
       HeadingHold_Stop();
       Motor_StopAll();
@@ -199,7 +211,7 @@ static void command(void)
   if (count == 1U)
   {
     int32_t value = values[0];
-    if (strcmp(cmd, "scope") == 0 && value >= 0 && value <= 4)
+    if (strcmp(cmd, "scope") == 0 && value >= 0 && value <= 5)
     {
       g_scope = (uint8_t)value;
       g_last_send = HAL_GetTick();
@@ -219,6 +231,7 @@ static void command(void)
   if (count == 2U && strcmp(cmd, "motor") == 0 &&
       values[1] >= -1000 && values[1] <= 1000)
   {
+    AcTest_Release();
     LineTrack_Stop();
     HeadingHold_Stop();
     Motor_Result result = Motor_SetOutput(id, (int16_t)values[1]);
@@ -233,6 +246,7 @@ static void command(void)
     Motor_Result result = Motor_SetSpeed(id, values[1]);
     if (result == MOTOR_OK)
     {
+      AcTest_Release();
       LineTrack_Stop();
       HeadingHold_Stop();
     }
@@ -354,6 +368,20 @@ static void speed_field(int32_t milli)
   append((char)('0' + magnitude % 10U));
   append(',');
 }
+static void ac_telemetry(void)
+{
+  AcTest_Status status;
+  AcTest_GetStatus(&status);
+  fw_prefix();
+  field((int32_t)HAL_GetTick());
+  field((int32_t)status.elapsed_ms);
+  field(status.heading.error_01deg);
+  field(status.heading.dv_mmps);
+  field(status.heading.base_mmps);
+  binary_field(status.bitmap);
+  number(status.state);
+  append('\n');
+}
 static void heading_telemetry(void)
 {
   HeadingHold_Status status;
@@ -460,6 +488,7 @@ void DebugSerial_Task(void)
     {
       if (event.type == KEY_EVENT_PRESSED)
       {
+        Display_OnKeyPressed((Key_Id)event.key);
         const char *prefix = "key id=";
         const char *suffix = " pressed\n";
         while (*prefix) { append(*prefix++); }
@@ -471,7 +500,8 @@ void DebugSerial_Task(void)
     if (!g_length && (uint32_t)(HAL_GetTick() - g_last_send) >= period)
     {
       g_last_send = HAL_GetTick();
-      if (g_scope == 4U) { heading_telemetry(); }
+      if (g_scope == 5U) { ac_telemetry(); }
+      else if (g_scope == 4U) { heading_telemetry(); }
       else if (g_scope == 3U) { line_telemetry(); }
       else if (g_scope) { response_telemetry(); }
       else { telemetry(); }
