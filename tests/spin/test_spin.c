@@ -8,6 +8,8 @@
 #include "grayscale.h"
 #include "indicator.h"
 #include "icm45686.h"
+#include "imu_attitude.h"
+#include "display.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -33,6 +35,8 @@ void MotorPort_SetDirection(uint8_t id, uint8_t value) { (void)id; (void)value; 
 bool Key_ReadEvent(Key_Event *e) { (void)e; return false; }
 uint8_t Grayscale_Read(void) { return 0; }
 Icm45686_Result Icm45686_GetLatest(Icm45686_Sample *s) { (void)s; return ICM45686_NO_DATA; }
+bool ImuAttitude_GetLatest(ImuAttitude_Sample *s) { (void)s; return false; }
+void Display_OnKeyPressed(Key_Id key) { (void)key; }
 void LED_Set(bool v) { (void)v; }
 void Buzzer_Set(bool v) { (void)v; }
 uint16_t UART_Read(UART_Port p, uint8_t *data, uint16_t cap)

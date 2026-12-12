@@ -350,6 +350,11 @@ void ImuAttitude_Task(void)
   }
 }
 
+bool ImuAttitude_IsCalibrated(void)
+{
+  return g_output.calibrated;
+}
+
 bool ImuAttitude_GetLatest(ImuAttitude_Sample *out)
 {
   if (out == NULL)
