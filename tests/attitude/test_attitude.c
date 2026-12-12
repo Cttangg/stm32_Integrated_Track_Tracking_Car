@@ -8,6 +8,7 @@
 
 static Icm45686_Sample input;
 static Icm45686_Result sensor_result;
+static bool input_pending;
 static Motor_SpeedSample wheels[2];
 static int16_t outputs[2];
 static uint32_t clock_ms;
@@ -17,6 +18,20 @@ Icm45686_Result Icm45686_GetLatest(Icm45686_Sample *out)
 {
   *out = input;
   return sensor_result;
+}
+Icm45686_Result Icm45686_PopSample(Icm45686_Sample *out)
+{
+  if (sensor_result != ICM45686_OK)
+  {
+    return sensor_result;
+  }
+  if (!input_pending)
+  {
+    return ICM45686_NO_DATA;
+  }
+  input_pending = false;
+  *out = input;
+  return ICM45686_OK;
 }
 Motor_Result Motor_GetSpeedSample(Motor_Id id, Motor_SpeedSample *out)
 {
@@ -41,6 +56,7 @@ static void reset(void)
   memset(outputs, 0, sizeof(outputs));
   clock_ms = 0U;
   sensor_result = ICM45686_OK;
+  input_pending = false;
   ImuAttitude_Init();
   assert(!ImuAttitude_IsCalibrated());
 }
@@ -51,11 +67,13 @@ static void step(float ax, float ay, float az, float gx, float gy, float gz)
   for (unsigned i = 0U; i < 3U; ++i)
   {
     input.accel_raw[i] = (int16_t)lroundf(a[i] * 8192.0f);
-    input.gyro_raw[i] = (int16_t)lroundf(g[i] * 32.768f);
+    input.gyro_raw[i] = (int16_t)lroundf(g[i] * 16.384f);
   }
-  clock_ms += 5U;
+  clock_ms += 2U;
   input.timestamp_ms = clock_ms;
+  input.dt_us = 2000U;
   ++input.sequence;
+  input_pending = true;
   ImuAttitude_Task();
 }
 
@@ -69,7 +87,7 @@ static ImuAttitude_Sample latest(void)
 
 static void calibrate(float ax, float ay, float az, float bias)
 {
-  for (unsigned i = 0U; i < 401U; ++i)
+  for (unsigned i = 0U; i < 501U; ++i)
   {
     step(ax, ay, az, 0.0f, 0.0f, bias);
   }
@@ -85,22 +103,22 @@ static void test_calibration_and_rotation(void)
   near(out.yaw_deg, 0, 0.01f);
   near(out.gyro_dps[2], 0, 0.001f);
   assert(out.heading_continuous);
-  for (unsigned i = 0U; i < 200U; ++i) step(0, 0, 1, 0, 0, 90.5f);
+  for (unsigned i = 0U; i < 500U; ++i) step(0, 0, 1, 0, 0, 90.5f);
   out = latest();
-  /* 梯形积分：从 0 跃变到 90 dps 经 200 拍为 199.5*0.45=89.775°，补 1 拍回 0 精确为 90°。 */
-  near(out.yaw_deg, 89.775f, 0.05f);
-  near(out.yaw_rate_dps, 90, 0.05f);
+  /* 梯形积分：500 Hz 下 500 拍 90 dps 从 0 跃变为 499.5*0.18=89.91°，补 1 拍回 0 为 90°。 */
+  near(out.yaw_deg, 89.91f, 0.08f);
+  near(out.yaw_rate_dps, 90, 0.08f);
   step(0, 0, 1, 0, 0, 0.5f);
   out = latest();
-  near(out.yaw_deg, 90, 0.05f);
+  near(out.yaw_deg, 90, 0.08f);
   for (unsigned i = 0U; i < 20U; ++i) ImuAttitude_Task();
   near(latest().yaw_deg, out.yaw_deg, 0.00001f);
-  for (unsigned i = 0U; i < 400U; ++i) step(0, 0, 1, 0, 0, -89.5f);
+  for (unsigned i = 0U; i < 1000U; ++i) step(0, 0, 1, 0, 0, -89.5f);
   step(0, 0, 1, 0, 0, 0.5f);
-  near(latest().yaw_deg, -90, 0.1f);
-  for (unsigned i = 0U; i < 400U; ++i) step(0, 0, 1, 0, 0, 90.5f);
+  near(latest().yaw_deg, -90, 0.15f);
+  for (unsigned i = 0U; i < 1000U; ++i) step(0, 0, 1, 0, 0, 90.5f);
   step(0, 0, 1, 0, 0, 0.5f);
-  near(latest().yaw_deg, 90, 0.15f);
+  near(latest().yaw_deg, 90, 0.2f);
 }
 
 static void test_tilt_and_feedback(void)
@@ -115,12 +133,12 @@ static void test_tilt_and_feedback(void)
   reset();
   calibrate(0, 0, 1, 0);
   wheels[0].enabled = 1U; /* 阻止静止零偏窗口干扰融合反馈检查。 */
-  for (unsigned i = 0U; i < 2000U; ++i) step(0, 0.5f, 0.8660254f, 0, 0, 0);
+  for (unsigned i = 0U; i < 5000U; ++i) step(0, 0.5f, 0.8660254f, 0, 0, 0);
   near(latest().roll_deg, 30, 0.05f);
   near(latest().yaw_deg, 0, 0.01f);
   float roll = latest().roll_deg;
   /* 2g的方向变化不应被当成重力修正。 */
-  for (unsigned i = 0U; i < 200U; ++i) step(0, 0, 2, 0, 0, 0);
+  for (unsigned i = 0U; i < 500U; ++i) step(0, 0, 2, 0, 0, 0);
   near(latest().roll_deg, roll, 0.01f);
   reset();
   calibrate(-1, 0, 0, 0);
@@ -131,21 +149,21 @@ static void test_stationary_rejection(void)
 {
   ImuAttitude_Sample out;
   reset();
-  for (unsigned i = 0U; i < 500U; ++i) step(0, 0, 1, 0, 0, 5);
+  for (unsigned i = 0U; i < 600U; ++i) step(0, 0, 1, 0, 0, 5);
   assert(!ImuAttitude_GetLatest(&out) && !out.calibrated);
   reset();
   outputs[0] = 100;
-  for (unsigned i = 0U; i < 500U; ++i) step(0, 0, 1, 0, 0, 0);
+  for (unsigned i = 0U; i < 600U; ++i) step(0, 0, 1, 0, 0, 0);
   assert(!ImuAttitude_GetLatest(&out));
   outputs[0] = 0;
-  for (unsigned i = 0U; i < 500U; ++i)
+  for (unsigned i = 0U; i < 600U; ++i)
   {
     ++wheels[0].total_counts;
     step(0, 0, 1, 0, 0, 0);
   }
   assert(!ImuAttitude_GetLatest(&out));
   reset();
-  for (unsigned i = 0U; i < 500U; ++i)
+  for (unsigned i = 0U; i < 600U; ++i)
   {
     step((i & 1U) ? 0.1f : -0.1f, 0, 0.995f, 0, 0, 0);
   }
@@ -168,7 +186,7 @@ static void test_gaps_and_reset(void)
   assert(out.missed_samples == 2U && !out.heading_continuous);
   step(0, 0, 1, 0, 0, 90);
   out = latest();
-  near(out.yaw_deg, 0.45f, 0.01f);
+  near(out.yaw_deg, 0.18f, 0.01f);
   assert(!out.heading_continuous);
   sensor_result = ICM45686_ERROR_IO;
   ImuAttitude_Task();
@@ -196,26 +214,26 @@ static void test_timer_and_sequence_wrap(void)
   calibrate(0, 0, 1, 0);
   assert(latest().missed_samples == 0U);
   assert(latest().heading_continuous);
-  for (unsigned i = 0U; i < 200U; ++i) step(0, 0, 1, 0, 0, 90);
+  for (unsigned i = 0U; i < 500U; ++i) step(0, 0, 1, 0, 0, 90);
   step(0, 0, 1, 0, 0, 0);
-  near(latest().yaw_deg, 90, 0.05f);
+  near(latest().yaw_deg, 90, 0.08f);
   assert(!ImuAttitude_GetLatest(NULL));
 }
 
 static void turn_90_tilted_with_centripetal(float gx, float gy, float gz)
 {
-  for (unsigned i = 1U; i <= 10U; ++i)
+  for (unsigned i = 1U; i <= 25U; ++i)
   {
-    float w = 18.0f * (float)i;
+    float w = 7.2f * (float)i;
     step(gx, gy + 0.25f, gz, w * gx, w * gy, w * gz);
   }
-  for (unsigned i = 0U; i < 90U; ++i)
+  for (unsigned i = 0U; i < 225U; ++i)
   {
     step(gx, gy + 0.25f, gz, 180.0f * gx, 180.0f * gy, 180.0f * gz);
   }
-  for (unsigned i = 1U; i <= 10U; ++i)
+  for (unsigned i = 1U; i <= 25U; ++i)
   {
-    float w = 18.0f * (float)(10U - i);
+    float w = 7.2f * (float)(25U - i);
     step(gx, gy + 0.25f, gz, w * gx, w * gy, w * gz);
   }
 }
@@ -230,27 +248,44 @@ static void test_tilted_turn_centripetal_isolation(void)
   calibrate(gx, gy, gz, 0.0f);
   wheels[0].enabled = 1U;
   turn_90_tilted_with_centripetal(gx, gy, gz);
-  near(latest().yaw_deg, 90.0f, 0.05f);
+  near(latest().yaw_deg, 90.0f, 0.08f);
   turn_90_tilted_with_centripetal(gx, gy, gz);
-  near(fabsf(latest().yaw_deg), 180.0f, 0.05f);
+  near(fabsf(latest().yaw_deg), 180.0f, 0.08f);
   turn_90_tilted_with_centripetal(gx, gy, gz);
-  near(latest().yaw_deg, -90.0f, 0.05f);
+  near(latest().yaw_deg, -90.0f, 0.08f);
   turn_90_tilted_with_centripetal(gx, gy, gz);
-  near(latest().yaw_deg, 0.0f, 0.05f);
+  near(latest().yaw_deg, 0.0f, 0.08f);
+
+  /* 高速旋转（1200 °/s，超过原 ±1000 dps 上限）0.32 s 完成整圈 360°，验证无削顶与高精度。 */
+  for (unsigned i = 1U; i <= 10U; ++i)
+  {
+    float w = 120.0f * (float)i;
+    step(gx, gy + 0.35f, gz, w * gx, w * gy, w * gz);
+  }
+  for (unsigned i = 0U; i < 140U; ++i)
+  {
+    step(gx, gy + 0.35f, gz, 1200.0f * gx, 1200.0f * gy, 1200.0f * gz);
+  }
+  for (unsigned i = 1U; i <= 10U; ++i)
+  {
+    float w = 120.0f * (float)(10U - i);
+    step(gx, gy + 0.35f, gz, w * gx, w * gy, w * gz);
+  }
+  near(latest().yaw_deg, 0.0f, 0.1f);
 }
 
 static void test_static_deadband_with_encoder(void)
 {
   reset();
   calibrate(0, 0, 1, 0);
-  /* 双轮静止时 0.05 dps 残余微漂应被 0.08 dps 死区锁零。 */
-  for (unsigned i = 0U; i < 200U; ++i) step(0, 0, 1, 0, 0, 0.05f);
+  /* 双轮静止时 1 LSB (1/16.384 = 0.061035 dps) 残余微漂应被 0.08 dps 死区锁零。 */
+  for (unsigned i = 0U; i < 500U; ++i) step(0, 0, 1, 0, 0, 0.06f);
   near(latest().yaw_deg, 0.0f, 0.001f);
-  /* 车轮运动时死区关闭，2 LSB (2/32.768 = 0.061035 dps) 应完整积分。 */
+  /* 车轮运动时死区关闭，1 LSB (1/16.384 = 0.061035 dps) 应完整积分。 */
   wheels[0].enabled = 1U;
-  for (unsigned i = 0U; i < 200U; ++i) step(0, 0, 1, 0, 0, 0.05f);
+  for (unsigned i = 0U; i < 500U; ++i) step(0, 0, 1, 0, 0, 0.06f);
   step(0, 0, 1, 0, 0, 0.0f);
-  near(latest().yaw_deg, 2.0f / 32.768f, 0.002f);
+  near(latest().yaw_deg, 1.0f / 16.384f, 0.002f);
 }
 
 int main(void)

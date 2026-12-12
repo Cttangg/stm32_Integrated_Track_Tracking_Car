@@ -10,7 +10,7 @@
 #define RAD_PER_DEG 0.01745329252f
 #define DEG_PER_RAD 57.29577951f
 #define ACCEL_INV_LSB (1.0f / 8192.0f)
-#define GYRO_INV_LSB (1.0f / 32.768f)
+#define GYRO_INV_LSB (1.0f / 16.384f)
 
 static const uint8_t g_axis[3] = IMU_ATTITUDE_AXIS_INDEX;
 static const float g_sign[3] = IMU_ATTITUDE_AXIS_SIGN;
@@ -64,12 +64,17 @@ static bool wheels_stopped(void)
       g_have_counts = false;
       return false;
     }
-    if (wheel.total_counts != g_counts[i] || wheel.enabled ||
-        wheel.target_milli != 0 || Motor_GetOutput((Motor_Id)i) != 0)
+    int64_t diff = wheel.total_counts - g_counts[i];
+    if (diff < 0)
+    {
+      diff = -diff;
+    }
+    if (!g_have_counts || diff > IMU_ATTITUDE_STATIC_ENC_TOLERANCE ||
+        wheel.enabled || wheel.target_milli != 0 || Motor_GetOutput((Motor_Id)i) != 0)
     {
       stopped = false;
+      g_counts[i] = wheel.total_counts;
     }
-    g_counts[i] = wheel.total_counts;
   }
   g_have_counts = true;
   return stopped;
@@ -177,32 +182,28 @@ static void update_up_vector(const float a[3], float a2, const float gyro[3], fl
     }
   }
 
+  /* 二阶中点法（RK2）更新铅垂向量，降低快转截断误差且不引入三角函数。 */
+  float half_dt = 0.5f * dt;
+  float mx = g_v[0] + (g_v[1]*wz - g_v[2]*wy) * half_dt;
+  float my = g_v[1] + (g_v[2]*wx - g_v[0]*wz) * half_dt;
+  float mz = g_v[2] + (g_v[0]*wy - g_v[1]*wx) * half_dt;
   float next[3] = {
-    g_v[0] + (g_v[1]*wz - g_v[2]*wy) * dt,
-    g_v[1] + (g_v[2]*wx - g_v[0]*wz) * dt,
-    g_v[2] + (g_v[0]*wy - g_v[1]*wx) * dt
+    g_v[0] + (my*wz - mz*wy) * dt,
+    g_v[1] + (mz*wx - mx*wz) * dt,
+    g_v[2] + (mx*wy - my*wx) * dt
   };
   set_unit_vec(g_v, next);
   g_angles_dirty = true;
 }
 
-void ImuAttitude_Task(void)
+static void process_sample(const Icm45686_Sample *sample)
 {
-  Icm45686_Sample sample;
-  if (Icm45686_GetLatest(&sample) != ICM45686_OK)
-  {
-    g_output.valid = false;
-    g_output.heading_continuous = false;
-    g_have_prev_rate = false;
-    reset_window();
-    return;
-  }
-  if (g_have_sample && sample.sequence == g_sequence)
+  if (g_have_sample && sample->sequence == g_sequence)
   {
     return;
   }
-  uint32_t dt_ms = sample.timestamp_ms - g_time;
-  uint32_t sequence_delta = sample.sequence - g_sequence;
+  uint32_t dt_ms = sample->timestamp_ms - g_time;
+  uint32_t sequence_delta = sample->sequence - g_sequence;
   if (g_have_sample && sequence_delta > UINT32_MAX / 2U)
   {
     /* 驱动重初始化导致序号回退，重新校准；正常无符号回绕不受影响。 */
@@ -215,8 +216,8 @@ void ImuAttitude_Task(void)
     g_output.missed_samples += sequence_delta - 1U;
   }
   g_have_sample = true;
-  g_sequence = sample.sequence;
-  g_time = sample.timestamp_ms;
+  g_sequence = sample->sequence;
+  g_time = sample->timestamp_ms;
   g_output.timestamp_ms = g_time;
   if (!contiguous)
   {
@@ -225,7 +226,7 @@ void ImuAttitude_Task(void)
     if (g_output.calibrated)
     {
       float gyro_gap[3];
-      map_gyro(&sample, gyro_gap);
+      map_gyro(sample, gyro_gap);
       for (unsigned i = 0U; i < 3U; ++i)
       {
         gyro_gap[i] -= g_bias[i];
@@ -245,11 +246,11 @@ void ImuAttitude_Task(void)
 
   float a[3], gyro[3];
   bool stationary = wheels_stopped();
-  map_gyro(&sample, gyro);
+  map_gyro(sample, gyro);
   for (unsigned i = 0U; i < 3U; ++i)
   {
     /* 直接转换原始数，避免驱动整数物理量的小数截断。 */
-    a[i] = (float)sample.accel_raw[g_axis[i]] * g_sign[i] * ACCEL_INV_LSB;
+    a[i] = (float)sample->accel_raw[g_axis[i]] * g_sign[i] * ACCEL_INV_LSB;
     if (fabsf(gyro[i]) > IMU_ATTITUDE_STATIC_GYRO_DPS)
     {
       stationary = false;
@@ -303,7 +304,9 @@ void ImuAttitude_Task(void)
     gyro[i] -= g_bias[i];
     g_output.gyro_dps[i] = gyro[i];
   }
-  float dt = (float)dt_ms * 0.001f;
+  /* 优先使用 DWT 72 MHz 微秒步长，主机测试或首帧自动回退到毫秒步长。 */
+  float dt = (sample->dt_us > 0U && sample->dt_us <= IMU_ATTITUDE_MAX_GAP_MS * 1000U) ?
+      (float)sample->dt_us * 1e-6f : (float)dt_ms * 0.001f;
   float yaw_rate = project_yaw_rate(gyro, stationary);
   float avg_rate = g_have_prev_rate ? 0.5f * (g_prev_yaw_rate + yaw_rate) : yaw_rate;
   g_prev_yaw_rate = yaw_rate;
@@ -325,9 +328,26 @@ void ImuAttitude_Task(void)
   g_output.valid = true;
 }
 
-bool ImuAttitude_IsCalibrated(void)
+void ImuAttitude_Task(void)
 {
-  return g_output.calibrated;
+  Icm45686_Sample sample;
+  for (uint8_t i = 0U; i < ICM45686_FIFO_CAPACITY; ++i)
+  {
+    Icm45686_Result rc = Icm45686_PopSample(&sample);
+    if (rc == ICM45686_OK)
+    {
+      process_sample(&sample);
+      continue;
+    }
+    if (rc != ICM45686_NO_DATA)
+    {
+      g_output.valid = false;
+      g_output.heading_continuous = false;
+      g_have_prev_rate = false;
+      reset_window();
+    }
+    return;
+  }
 }
 
 bool ImuAttitude_GetLatest(ImuAttitude_Sample *out)
