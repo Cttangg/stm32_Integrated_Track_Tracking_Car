@@ -11,11 +11,17 @@ _Static_assert(sizeof(int1_status0_t) == 1U, "Unexpected IMU status layout");
 
 static inv_imu_device_t g_device;
 static Icm45686_Sample g_sample;
+static Icm45686_Sample g_fifo[ICM45686_FIFO_CAPACITY];
 static Icm45686_Status g_status;
 static volatile uint8_t g_enabled;
 static uint8_t g_divider;
 static uint8_t g_retry;
 static uint8_t g_sample_valid;
+static uint8_t g_fifo_head;
+static uint8_t g_fifo_tail;
+static uint8_t g_fifo_count;
+static uint8_t g_have_cy;
+static uint32_t g_last_cy;
 
 static Icm45686_Result init_failed(int result)
 {
@@ -50,6 +56,11 @@ Icm45686_Result Icm45686_Init(void)
   g_sample_valid = 0U;
   g_divider = 0U;
   g_retry = 0U;
+  g_fifo_head = 0U;
+  g_fifo_tail = 0U;
+  g_fifo_count = 0U;
+  g_have_cy = 0U;
+  g_last_cy = 0U;
 
   IMU_CHECK(Icm45686Port_Init());
   g_device.transport.read_reg = Icm45686Port_ReadReg;
@@ -70,11 +81,11 @@ Icm45686_Result Icm45686_Init(void)
   Icm45686Port_SleepUs(2U);
   IMU_CHECK(inv_imu_soft_reset(&g_device));
   IMU_CHECK(inv_imu_set_accel_fsr(&g_device, ACCEL_CONFIG0_ACCEL_UI_FS_SEL_4_G));
-  IMU_CHECK(inv_imu_set_gyro_fsr(&g_device, GYRO_CONFIG0_GYRO_UI_FS_SEL_1000_DPS));
-  IMU_CHECK(inv_imu_set_accel_frequency(&g_device, ACCEL_CONFIG0_ACCEL_ODR_200_HZ));
-  IMU_CHECK(inv_imu_set_gyro_frequency(&g_device, GYRO_CONFIG0_GYRO_ODR_200_HZ));
-  IMU_CHECK(inv_imu_set_accel_ln_bw(&g_device, IPREG_SYS2_REG_131_ACCEL_UI_LPFBW_DIV_4));
-  IMU_CHECK(inv_imu_set_gyro_ln_bw(&g_device, IPREG_SYS1_REG_172_GYRO_UI_LPFBW_DIV_4));
+  IMU_CHECK(inv_imu_set_gyro_fsr(&g_device, GYRO_CONFIG0_GYRO_UI_FS_SEL_2000_DPS));
+  IMU_CHECK(inv_imu_set_accel_frequency(&g_device, ACCEL_CONFIG0_ACCEL_ODR_800_HZ));
+  IMU_CHECK(inv_imu_set_gyro_frequency(&g_device, GYRO_CONFIG0_GYRO_ODR_800_HZ));
+  IMU_CHECK(inv_imu_set_accel_ln_bw(&g_device, IPREG_SYS2_REG_131_ACCEL_UI_LPFBW_DIV_8));
+  IMU_CHECK(inv_imu_set_gyro_ln_bw(&g_device, IPREG_SYS1_REG_172_GYRO_UI_LPFBW_DIV_8));
 
   /* 仅轮询器件内部 DRDY 状态，不依赖 MCU EXTI 接线。 */
   pin.int_polarity = INTX_CONFIG2_INTX_POLARITY_HIGH;
@@ -113,6 +124,7 @@ static bool capture(void)
   if (rc != 0)
   {
     g_sample_valid = 0U;
+    g_have_cy = 0U;
     g_status.read_errors++;
     g_status.last_result = ICM45686_ERROR_IO;
     return true;
@@ -123,6 +135,7 @@ static bool capture(void)
       raw.gyro_data[1] == INT16_MIN || raw.gyro_data[2] == INT16_MIN)
   {
     g_sample_valid = 0U;
+    g_have_cy = 0U;
     g_status.last_result = ICM45686_NO_DATA;
     return true;
   }
@@ -133,17 +146,41 @@ static bool capture(void)
     int32_t g = raw.gyro_data[i];
     g_sample.accel_raw[i] = (int16_t)a;
     g_sample.gyro_raw[i] = (int16_t)g;
-    /* ±4g: 4000/32768 == 125/1024；±1000dps: 1000000/32768 == 15625/512 */
+    /* ±4g: 4000/32768 == 125/1024；±2000dps: 2000000/32768 == 15625/256 */
     g_sample.accel_mg[i] = (a * 125) / 1024;
-    g_sample.gyro_mdps[i] = (g * 15625) / 512;
+    g_sample.gyro_mdps[i] = (g * 15625) / 256;
   }
   g_sample.temperature_raw = raw.temp_data;
   /* 1000/128 == 125/16 */
   g_sample.temperature_mdegc = 25000 + ((int32_t)raw.temp_data * 125) / 16;
   g_sample.timestamp_ms = HAL_GetTick();
+  uint32_t cy = DWT->CYCCNT;
+  uint32_t dt_us = 0U;
+  if (g_have_cy != 0U)
+  {
+    uint32_t d = (cy - g_last_cy) / ICM45686_DWT_CYCLES_PER_US;
+    if (d > 0U && d <= ICM45686_SAMPLE_MAX_AGE_MS * 1000U)
+    {
+      dt_us = d;
+    }
+  }
+  g_last_cy = cy;
+  g_have_cy = 1U;
+  g_sample.dt_us = dt_us;
   g_sample.sequence = ++g_status.sample_count;
   g_status.last_result = ICM45686_OK;
   g_sample_valid = 1U;
+
+  g_fifo[g_fifo_head] = g_sample;
+  g_fifo_head = (uint8_t)((g_fifo_head + 1U) % ICM45686_FIFO_CAPACITY);
+  if (g_fifo_count < ICM45686_FIFO_CAPACITY)
+  {
+    g_fifo_count++;
+  }
+  else
+  {
+    g_fifo_tail = g_fifo_head;
+  }
   return true;
 }
 
@@ -207,6 +244,53 @@ Icm45686_Result Icm45686_GetLatest(Icm45686_Sample *out)
   {
     *out = g_sample;
     result = ICM45686_OK;
+  }
+  __set_PRIMASK(key);
+  return result;
+}
+
+Icm45686_Result Icm45686_PopSample(Icm45686_Sample *out)
+{
+  Icm45686_Result result;
+  uint32_t key;
+
+  if (out == NULL)
+  {
+    return ICM45686_ERROR_PARAM;
+  }
+  key = __get_PRIMASK();
+  __disable_irq();
+  if (!g_status.initialized)
+  {
+    result = ICM45686_ERROR_NOT_READY;
+  }
+  else if (g_fifo_count > 0U)
+  {
+    Icm45686_Sample item = g_fifo[g_fifo_tail];
+    g_fifo_tail = (uint8_t)((g_fifo_tail + 1U) % ICM45686_FIFO_CAPACITY);
+    g_fifo_count--;
+    if ((uint32_t)(HAL_GetTick() - item.timestamp_ms) > ICM45686_SAMPLE_MAX_AGE_MS)
+    {
+      result = ICM45686_ERROR_STALE;
+    }
+    else
+    {
+      *out = item;
+      result = ICM45686_OK;
+    }
+  }
+  else if (!g_sample_valid)
+  {
+    result = (g_status.last_result == ICM45686_ERROR_IO) ?
+        ICM45686_ERROR_IO : ICM45686_NO_DATA;
+  }
+  else if ((uint32_t)(HAL_GetTick() - g_sample.timestamp_ms) > ICM45686_SAMPLE_MAX_AGE_MS)
+  {
+    result = ICM45686_ERROR_STALE;
+  }
+  else
+  {
+    result = ICM45686_NO_DATA;
   }
   __set_PRIMASK(key);
   return result;
