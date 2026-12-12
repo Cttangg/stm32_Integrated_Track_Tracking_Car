@@ -28,6 +28,7 @@ typedef struct
   int32_t gyro_mdps[3];
   int32_t temperature_mdegc;
   uint32_t timestamp_ms;
+  uint32_t dt_us;
   uint32_t sequence;
 } Icm45686_Sample;
 
@@ -45,10 +46,12 @@ typedef struct
 
 /* 在 HAL、SPI2 初始化后从主循环调用，初始化期间阻塞约 70 ms 以上。 */
 Icm45686_Result Icm45686_Init(void);
-/* SysTick 中 HAL_IncTick() 后调用；每 5 ms 在当前中断内直接读 SPI。 */
+/* SysTick 中 HAL_IncTick() 后调用；每 2 ms 在当前中断内直接读 SPI。 */
 void Icm45686_Tick1ms(void);
-/* 主循环获取一致快照，错误/过期时不修改 out；保持器件原始 XYZ 轴方向。 */
+/* 主循环获取最新一致快照（不消费队列），错误/过期时不修改 out；保持器件原始 XYZ 轴方向。 */
 Icm45686_Result Icm45686_GetLatest(Icm45686_Sample *out);
+/* 主循环按 FIFO 顺序弹出未消费样本（防前台偶发忙时漏帧）；无新样本返回 ICM45686_NO_DATA。 */
+Icm45686_Result Icm45686_PopSample(Icm45686_Sample *out);
 void Icm45686_GetStatus(Icm45686_Status *out);
 
 #ifdef __cplusplus
